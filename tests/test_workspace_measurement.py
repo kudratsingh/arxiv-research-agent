@@ -36,7 +36,7 @@ def fixture(store):
 
 
 def approve(store, packet, **changes):
-    return support.admission.policy(
+    return support.admission.active_policy(
         store,
         model_ids=[support.p.MODEL],
         purpose="workspace-measurement-only",

@@ -62,7 +62,7 @@ def test_v2_and_old_model_approval_cannot_authorize_new_requests(store):
     with pytest.raises(AdmissionError, match="bounded_v8_single_evidence_packet_required"):
         qualification_run.bound_jobs(store, "a", {**packet, "revision": "workspace-qualification-packet-v2"})
     _, inputs = qualification_run.bound_jobs(store, "a", packet)[0]
-    support.admission.policy(
+    support.admission.active_policy(
         store, model_ids=["claude-sonnet-4-6"], purpose="workspace-qualification",
         request_digest=_digest(inputs.snapshot()), request_id="one",
         transport_mode="mock", everyday_generation=False,

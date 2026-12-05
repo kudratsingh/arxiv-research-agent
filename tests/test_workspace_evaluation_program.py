@@ -40,7 +40,7 @@ def program(store):
 def adapter(store, owner="a", request_id="case1"):
     _, material, _ = support.support.source(store)
     inputs = support.p.prepare(store, owner, "summary", [material], question="What is supported by the selected source?")
-    support.admission.policy(store, owner=owner, model_ids=[support.p.MODEL],
+    support.admission.active_policy(store, owner=owner, model_ids=[support.p.MODEL],
         request_digest=_digest(inputs.snapshot()), request_id=request_id,
         purpose="workspace-research-evaluation", transport_mode="mock",
         everyday_generation=False, program_id="evaluation", program_authorization_digest=AUTH,
@@ -138,7 +138,7 @@ def test_program_member_cannot_fall_back_to_legacy_trial_or_generic_approval(sto
     program(store)
     add_program_member(store, "evaluation", "b")
     instance = adapter(store, owner="b", request_id="bound")
-    support.admission.policy(store, owner="b", model_ids=[support.p.MODEL],
+    support.admission.active_policy(store, owner="b", model_ids=[support.p.MODEL],
         purpose="workspace-qualification", transport_mode="mock", everyday_generation=False,
         request_id="legacy", request_digest=_digest(instance.inputs.snapshot()))
     with pytest.raises(AdmissionError, match="program_bound_principal"):

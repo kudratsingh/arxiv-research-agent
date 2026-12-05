@@ -50,6 +50,7 @@ import logging
 import socket
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1161,6 +1162,7 @@ def chargeable(
         resolver=registry(),
     )
     write_campaign(tmp_path, plan)
+    now = datetime.now(UTC)
     backend = LocalApprovalRecordBackend(
         [
             campaign_approval_record(
@@ -1174,8 +1176,8 @@ def chargeable(
                 workflow_allocation_usd_max=episode_usd,
                 judge_allocation_usd_max="0.000000",
                 approved_by="w07b-budget-fixture",
-                approved_at="2026-09-01T00:00:00Z",
-                expires_at="2026-12-01T00:00:00Z",
+                approved_at=(now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                expires_at=(now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
             )
         ]
     )

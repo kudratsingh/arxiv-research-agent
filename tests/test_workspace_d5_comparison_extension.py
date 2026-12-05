@@ -10,6 +10,13 @@ from src.workspace import d5_campaign_v19_extension as extension
 from src.workspace.admission import AdmissionError, _digest
 
 pytestmark = pytest.mark.unit
+V19_TEST_TIME = datetime(2026, 11, 17, 12, tzinfo=UTC)
+
+
+class FixtureClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return V19_TEST_TIME.astimezone(tz) if tz else V19_TEST_TIME.replace(tzinfo=None)
 
 
 @pytest.fixture
@@ -145,6 +152,8 @@ class ReadOnly:
 
 @pytest.fixture
 def prepared(snapshot, monkeypatch):
+    # Replay the historical authority window only inside this module's fixtures.
+    monkeypatch.setattr(extension, "datetime", FixtureClock)
     conn = ReadOnly(snapshot)
     monkeypatch.setattr(extension, "census", lambda *a, **kw: deepcopy(snapshot["history"]))
     value = extension.proposal(conn, extension.PROGRAM_ID, "sealed-plan", snapshot)
@@ -206,7 +215,7 @@ def valid_receipt(proposal):
     value = deepcopy(proposal)
     value["core"]["plan_digest"] = "a" * 64
     value["proposal_digest"] = _digest(value["core"])
-    now = datetime.now(UTC)
+    now = V19_TEST_TIME
     packet = "b" * 64
     return {
         "approved": True,
@@ -357,7 +366,7 @@ def test_primitive_exact_re_record_is_idempotent_after_progress_without_renewal(
     assert result["duplicate"] is True and conn.inserts == 1
     assert calls and all(ids is not None for ids in calls)
     assert conn.receipt["expires_at"] == original_expiry
-    changed = {**receipt, "approved_at": datetime.now(UTC).isoformat()}
+    changed = {**receipt, "approved_at": (V19_TEST_TIME - timedelta(seconds=1)).isoformat()}
     with pytest.raises(AdmissionError, match="immutable_or_revoked"):
         extension.record_external(conn, changed, packet=packet)
     assert conn.inserts == 1
@@ -374,7 +383,7 @@ def test_existing_expired_or_revoked_grant_cannot_be_re_recorded(prepared, stop,
     expected_template = deepcopy(receipt)
     monkeypatch.setattr(d5_campaign_operator, "template", lambda value: deepcopy(expected_template))
     if stop == "expired":
-        now = datetime.now(UTC)
+        now = V19_TEST_TIME
         receipt.update(
             approved_at=(now - timedelta(hours=2)).isoformat(),
             expires_at=(now - timedelta(hours=1)).isoformat(),

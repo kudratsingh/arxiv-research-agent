@@ -39,7 +39,7 @@ def approve(store, inputs, **changes):
             history = census(conn, "a")
         register_trial(store, "a", "synthetic-trial", history["history_digest"])
         changes["trial_id"] = "synthetic-trial"
-    return admission.policy(store, **{
+    return admission.active_policy(store, **{
         "model_ids": [p.MODEL], "purpose": "workspace-qualification",
         "request_digest": _digest(inputs.snapshot()), "transport_mode": "mock",
         "everyday_generation": False, "request_id": "one", **changes,
@@ -172,7 +172,7 @@ async def test_gate_binding_and_separate_qualification_approval_before_client(st
         adapter.start("small", "0.01")
     with pytest.raises(AdmissionError, match="owner_approval_required"):
         adapter.start("no", "0.5")
-    admission.policy(store, model_ids=[p.MODEL])
+    admission.active_policy(store, model_ids=[p.MODEL])
     with pytest.raises(AdmissionError, match="qualification_approval_required"):
         adapter.start("not-qualification", "0.5")
     approve(store, inputs, transport_mode="provider", request_id="wrong-mode")

@@ -154,5 +154,6 @@ def test_trial_cost_cannot_reset_on_another_day_or_request_id(store):
         conn.execute("UPDATE workspace_generation_jobs SET data=%s WHERE id=%s", (Jsonb(data), job))
         conn.execute("UPDATE workspace_spend_reservations SET workflow=1.10 WHERE job_id=%s", (job,))
     register(store)
+    replay_time = datetime(2026, 11, 5, tzinfo=UTC)
     with pytest.raises(AdmissionError, match="cumulative_trial_cost_cap"):
-        funded(store).start("next", "0.25", now=datetime(2026, 11, 5, tzinfo=UTC))
+        funded(store, reference_time=replay_time).start("next", "0.25", now=replay_time)

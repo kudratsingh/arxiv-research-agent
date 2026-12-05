@@ -53,6 +53,22 @@ def policy(store, owner="a", **changes):
     return data
 
 
+def active_policy(store, owner="a", *, reference_time=None, **changes):
+    """Synthetic policy for callers that use their real clock by default."""
+    now = reference_time if reference_time is not None else datetime.now(UTC)
+    valid_from = (now - timedelta(hours=1)).isoformat()
+    return policy(store, owner, **{
+        "valid_from": valid_from,
+        "expires_at": (now + timedelta(hours=1)).isoformat(),
+        "approval_record": {
+            "approval_id": "synthetic-only",
+            "approved_by": "synthetic-test-owner",
+            "approved_at": valid_from,
+        },
+        **changes,
+    })
+
+
 def inputs(store, version=1):
     item = support.ingest(store, version)
     with store.pool.connection() as conn:

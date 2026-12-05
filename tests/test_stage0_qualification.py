@@ -55,6 +55,7 @@ import contextlib
 import re
 import socket
 from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1290,6 +1291,7 @@ def _chargeable_plan(cfg: Settings) -> tuple[Any, LocalApprovalRecordBackend]:
         ),
         resolver=registry(),
     )
+    now = datetime.now(UTC)
     backend = LocalApprovalRecordBackend(
         [
             campaign_approval_record(
@@ -1303,8 +1305,8 @@ def _chargeable_plan(cfg: Settings) -> tuple[Any, LocalApprovalRecordBackend]:
                 workflow_allocation_usd_max="1.500000",
                 judge_allocation_usd_max="0.500000",
                 approved_by="stage-0-qualification-fixture",
-                approved_at="2026-09-01T00:00:00Z",
-                expires_at="2026-12-01T00:00:00Z",
+                approved_at=(now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                expires_at=(now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
             )
         ]
     )

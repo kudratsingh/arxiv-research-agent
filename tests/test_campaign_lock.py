@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import shutil
 import socket
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -863,7 +864,8 @@ def _chargeable_request(cfg: Settings) -> CampaignRequest:
     )
 
 
-def _approval(campaign_id: str, **overrides: Any) -> Any:
+def _approval(campaign_id: str, *, historical: bool = False, **overrides: Any) -> Any:
+    now = datetime.now(UTC)
     base: dict[str, Any] = {
         "approval_id": "approval_stage-one-smoke",
         "campaign_id": campaign_id,
@@ -874,8 +876,14 @@ def _approval(campaign_id: str, **overrides: Any) -> Any:
         "workflow_allocation_usd_max": "1.500000",
         "judge_allocation_usd_max": "0.500000",
         "approved_by": "owner",
-        "approved_at": "2026-09-01T00:00:00Z",
-        "expires_at": "2026-12-01T00:00:00Z",
+        "approved_at": (
+            "2026-09-01T00:00:00Z" if historical
+            else (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        ),
+        "expires_at": (
+            "2026-12-01T00:00:00Z" if historical
+            else (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        ),
     }
     base.update(overrides)
     return campaign_approval_record(**base)
@@ -952,7 +960,7 @@ class TestApprovalAdmitsAndAKeyDoesNot:
     ) -> None:
         cfg = config(use_mock_data=False)
         plan = plan_campaign(cfg, _chargeable_request(cfg), resolver=registry())
-        backend = LocalApprovalRecordBackend([_approval(plan.campaign_id, **overrides)])
+        backend = LocalApprovalRecordBackend([_approval(plan.campaign_id, historical=True, **overrides)])
         with pytest.raises(CampaignError, match=message):
             preflight_approval(plan, backend, verified_at="2026-09-05T00:00:00Z")
 
@@ -990,7 +998,7 @@ class TestApprovalAdmitsAndAKeyDoesNot:
         plan = plan_campaign(cfg, _chargeable_request(cfg), resolver=registry())
         path = tmp_path / "approvals.json"
         path.write_text(
-            json.dumps([_approval(plan.campaign_id).model_dump(mode="json")]),
+            json.dumps([_approval(plan.campaign_id, historical=True).model_dump(mode="json")]),
             encoding="utf-8",
         )
         backend = LocalApprovalRecordBackend.from_file(path)
