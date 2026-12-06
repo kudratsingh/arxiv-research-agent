@@ -1,4 +1,4 @@
-"""Verify the isolated credential locally or launch an already approved 401 successor once."""
+"""Verify the isolated credential locally or launch an already approved sealed successor once."""
 
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ from psycopg_pool import ConnectionPool
 
 from src.workspace.admission import AdmissionError
 from src.workspace.d5_benchmark import database, read
-from src.workspace.d5_continuation_authority import AUTHENTICATION_EXTENSION_ID, active
+from src.workspace.d5_continuation_authority import (
+    AUTHENTICATION_EXTENSION_ID,
+    EVALUATION_EXTENSION_ID,
+    active,
+)
 from src.workspace.d5_continuation_packet import verify_packet
 from src.workspace.d5_qualification_secret import qualification_environment
 
@@ -53,7 +57,7 @@ def verify_first_dispatch(pool: ConnectionPool, packet: dict, scope: str) -> Non
             receipt["scope_id"] != scope
             or receipt["transport_mode"] != "provider"
             or receipt["authorization_kind"] != "owner"
-            or core["extension_id"] != AUTHENTICATION_EXTENSION_ID
+            or core["extension_id"] not in {AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID}
             or row != ("active",)
             or conn.execute(
                 "SELECT 1 FROM workspace_generation_jobs WHERE owner=ANY(%s)",
@@ -66,7 +70,10 @@ def verify_first_dispatch(pool: ConnectionPool, packet: dict, scope: str) -> Non
 def run(packet_path: Path, out: Path) -> int:
     packet = read(packet_path)
     verify_packet(packet)
-    if packet["campaign_extension"]["core"]["extension_id"] != AUTHENTICATION_EXTENSION_ID:
+    if packet["campaign_extension"]["core"]["extension_id"] not in {
+        AUTHENTICATION_EXTENSION_ID,
+        EVALUATION_EXTENSION_ID,
+    }:
         raise AdmissionError("d5_authentication_successor_packet_required")
     if out.exists() or any(
         out.resolve().is_relative_to(Path(prefix))

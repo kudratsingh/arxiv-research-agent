@@ -28,7 +28,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--authentication-successor", action="store_true")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--authentication-successor", action="store_true")
+    variants.add_argument("--evaluation-successor", action="store_true")
     parser.add_argument("--compare-packet", type=Path)
     args = parser.parse_args()
     if (
@@ -51,8 +53,8 @@ def main() -> None:
     ):
         parser.error("use a new directory under permanent evidence storage")
     args.out.mkdir(mode=0o700)
-    if args.authentication_successor and args.compare_packet is None:
-        parser.error("supply the stopped 401 packet as --compare-packet")
+    if (args.authentication_successor or args.evaluation_successor) and args.compare_packet is None:
+        parser.error("supply the exact stopped predecessor packet as --compare-packet")
     old = read(
         args.compare_packet
         or Path("planning/15-evaluation-audit-and-recovery/evidence/behavior-v20/packet.json.gz")
@@ -65,8 +67,9 @@ def main() -> None:
         packet = freeze(
             store,
             snapshot,
-            new_window=not args.authentication_successor,
+            new_window=not (args.authentication_successor or args.evaluation_successor),
             authentication_successor=args.authentication_successor,
+            evaluation_successor=args.evaluation_successor,
         )
         compiled = compile_packet(packet)
         old_cases = {case["id"]: case for case in (*old["cases"], *old["probes"])}
@@ -88,7 +91,7 @@ def main() -> None:
                 "original_case_exact": True,
             }
         assert old["scoring"] == packet["scoring"]
-        if not args.authentication_successor:
+        if not (args.authentication_successor or args.evaluation_successor):
             assert old["history"] == packet["history"]
         packet_path = args.out / "PACKET.json.gz"
         write(packet_path, packet)
@@ -147,6 +150,34 @@ def main() -> None:
                     assert_paired_contacts(
                         adapter, handler, 1 if compiled[key]["stage"] == "D" else 4
                     )
+            if args.evaluation_successor:
+                from decimal import Decimal
+
+                from src.workspace.admission import AdmissionError
+                from src.workspace.d5_continuation_authority import (
+                    active,
+                    validate_development_stop,
+                )
+                from src.workspace.qualification_budget import guard
+
+                scope = template(packet)["scope_id"]
+                owner = next(iter(compiled.values()))["owner"]
+                with store.pool.connection() as conn:
+                    validate_development_stop(conn)
+                    receipt, core = active(conn, packet["program_id"])
+                    assert receipt["scope_id"] == scope
+                    assert core["limits"]["new_jobs"] == 65
+                    policy = conn.execute(
+                        "SELECT data FROM workspace_budget_policies WHERE owner=%s", (owner,)
+                    ).fetchone()[0]
+                    try:
+                        guard(conn, owner, policy, reserve_usd=Decimal("0.50"))
+                    except AdmissionError as error:
+                        assert str(error) == "program_job_cap_exceeded"
+                    else:
+                        raise AssertionError("programme job 66 was not refused")
+                assert report["accounting"]["cumulative"]["funded_programme_jobs"] == 65
+                print("PASS: job 65 admitted under the sealed amendment; job 66 refused")
             again = asyncio.run(run(store, packet, offline=True, transport_factory=factory))
             assert again["outcomes"] == report["outcomes"]
             print("PASS: 10 jobs, 28 mock Messages, 28 exact paired mock counts, no redispatch")

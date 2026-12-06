@@ -17,7 +17,6 @@ from src.workspace.d5_continuation_policy import (
     LIMITS,
     PERIOD_LIMITS,
     PROFILE,
-    PROGRAM_LIMITS,
     PROGRESSION,
     REVISION,
     ROUTES,
@@ -117,14 +116,15 @@ def freeze(
     *,
     new_window: bool = False,
     authentication_successor: bool = False,
+    evaluation_successor: bool = False,
 ) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
     from src.workspace.d5_benchmark import check_storage
     from src.workspace.d5_campaign_v19_packet import public_programme_authority, verify_discovery
     from src.workspace.d5_continuation_authority import (
-        AUTHENTICATION_SNAPSHOT,
-        SNAPSHOT_DIGEST,
+        baseline_bindings,
+        extension_for,
         proposal,
     )
     from src.workspace.d5_freeze import code_bindings
@@ -138,7 +138,12 @@ def freeze(
     with store.pool.connection() as conn:
         if not conn.execute("SELECT 1 FROM workspace_d5_fixture_marker").fetchone():
             raise AdmissionError("continuation_freeze_fixture_required")
-    snapshot_digest = AUTHENTICATION_SNAPSHOT if authentication_successor else SNAPSHOT_DIGEST
+    extension = extension_for(
+        new_window=new_window,
+        authentication_successor=authentication_successor,
+        evaluation_successor=evaluation_successor,
+    )
+    snapshot_digest, _, _ = baseline_bindings(extension)
     if _digest(snapshot) != snapshot_digest:
         raise AdmissionError("continuation_exact_snapshot_required")
     old = predecessor()
@@ -218,6 +223,7 @@ def freeze(
             snapshot,
             new_window=new_window,
             authentication_successor=authentication_successor,
+            evaluation_successor=evaluation_successor,
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -375,11 +381,10 @@ def verify_packet(p: dict[str, Any]) -> None:
             "row_digest": "e04732bb950b9a1d173aefe6efec97bf8ae19ab917d5186c8d2d1f1f1605013a",
         },
         "snapshot_digest": snapshot_digest,
-        "limits": PROGRAM_LIMITS,
+        **authority.capacity_fields(core.get("extension_id")),
         "period_limits": PERIOD_LIMITS,
         "campaign_limits": LIMITS,
         "plan_digest": plan_digest(p),
-        "capacity_change": False,
         "budget_change": False,
     }
     if (
@@ -480,7 +485,7 @@ def _template(p: dict[str, Any]) -> dict[str, Any]:
         "capacity_amendment_approved": False,
         "budget_adjustment_approved": False,
         "historical_uncertainty_exception_approved": False,
-        "programme_limits": PROGRAM_LIMITS,
+        "programme_limits": core["limits"],
         "period_limits": PERIOD_LIMITS,
         "programme_expires_at": core["programme_expiry"],
         **(
@@ -503,6 +508,8 @@ def receipt_matches(p: dict[str, Any], receipt: dict[str, Any]) -> bool:
         "transport_mode",
         "historical_uncertainty_exception_approved",
     }
+    if expected["campaign_extension"]["core"]["capacity_change"]:
+        mutable.add("capacity_amendment_approved")
     if "programme_window_approved" in expected:
         mutable.update(("programme_window_approved", "programme_expires_at"))
     return set(receipt) == set(expected) and all(
@@ -552,6 +559,7 @@ def authorize_fixture(store: Any, p: dict[str, Any]) -> dict[str, Any]:
     ):
         raise AdmissionError("continuation_fixture_mock_only")
     value = template(p)
+    value["capacity_amendment_approved"] = p["campaign_extension"]["core"]["capacity_change"]
     now = datetime.now(UTC)
     if "programme_window_approved" in value:
         seconds = p["campaign_extension"]["core"]["expiry_policy"][
