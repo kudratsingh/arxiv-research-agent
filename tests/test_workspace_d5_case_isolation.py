@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as datetime_module
 import hashlib
 import json
 import os
@@ -76,11 +77,16 @@ async def test_v19_still_stops_on_same_evaluation_failure(monkeypatch):
     monkeypatch.setenv("WORKSPACE_D5_OFFLINE", "1")
     # Replay the stopped v19 behavior inside its original approval period.
     from src.workspace import (
+        admission,
         d5_adapter,
         d5_authorization,
         d5_campaign_operator,
         d5_campaign_v19_extension,
+        d5_deadlines,
         d5_scope,
+        measurement,
+        provider_adapter,
+        qualification_accounting,
     )
 
     class ArchivedClock(datetime):
@@ -90,12 +96,17 @@ async def test_v19_still_stops_on_same_evaluation_failure(monkeypatch):
             return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
 
     for module in (
+        datetime_module,  # The production runner imports datetime in preflight.
+        admission,
         d5_adapter,
         d5_authorization,
-        d5_campaign,
         d5_campaign_operator,
         d5_campaign_v19_extension,
+        d5_deadlines,
         d5_scope,
+        measurement,
+        provider_adapter,
+        qualification_accounting,
     ):
         monkeypatch.setattr(module, "datetime", ArchivedClock)
 
@@ -109,7 +120,7 @@ async def test_v19_still_stops_on_same_evaluation_failure(monkeypatch):
             return calls[key]
 
         report = await d5_campaign.run(store, packet, offline=True, transport_factory=factory)
-        assert report["stop"]["case_id"] == EVALUATION
+        assert report["stop"]["case_id"] == EVALUATION, report["stop"]
         assert report["stop"]["reason"] == "campaign_development_contract_incomplete"
         assert "classification" not in report["stop"]
         assert list(calls) == packet["schedule"][:3]
