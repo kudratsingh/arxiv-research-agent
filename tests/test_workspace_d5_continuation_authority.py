@@ -89,6 +89,11 @@ def frozen_packet(request):
         # Use current code for admission mutations. The original bytes remain
         # independently verified as an archive and are inadmissible for dispatch.
         continuation.archived_template(packet)
+        from src.workspace.d5_adapter import qualification_producer
+        from src.workspace.d5_freeze import code_bindings
+
+        packet["adapter"] = qualification_producer()
+        packet["code"] = code_bindings()
         packet["continuation_producer"] = continuation.producer_bindings()
         rehash(packet)
         continuation.verify_packet(packet)

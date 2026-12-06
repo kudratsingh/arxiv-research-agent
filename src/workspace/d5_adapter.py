@@ -470,11 +470,16 @@ def initial_context(sealed: dict[str, Any]) -> dict[str, Any]:
     }
 
     if "quality_guidance_revision" in sealed:
-        from src.workspace.d5_quality_guidance import GUIDANCE_VERSION, guidance
-        if sealed["quality_guidance_revision"] != GUIDANCE_VERSION:
+        from src.workspace.d5_quality_guidance import GUIDANCE_VERSIONS, guidance
+
+        revision = sealed["quality_guidance_revision"]
+        if revision not in GUIDANCE_VERSIONS:
             raise AdmissionError("continuation_quality_guidance_revision_drift")
-        context["sealed_request"]["quality_guidance_revision"] = GUIDANCE_VERSION
-        context["authoring_guidance"] = {"revision": GUIDANCE_VERSION, "text": guidance("draft")}
+        context["sealed_request"]["quality_guidance_revision"] = revision
+        context["authoring_guidance"] = {
+            "revision": revision,
+            "text": guidance("draft", revision=revision, mode=sealed["assistance"]["mode"]),
+        }
     return context
 
 
@@ -809,8 +814,11 @@ class D5Adapter(QualificationAdapter):
         from src.workspace.d5_continuation_policy import enabled as continuation
         if continuation(dict(settings)):
             from src.workspace.d5_continuation_packet import producer_bindings
-            from src.workspace.d5_quality_guidance import GUIDANCE_VERSION
-            if settings.get("continuation_producer") != producer_bindings() or (operation == "workflow" and sealed.get("quality_guidance_revision") != GUIDANCE_VERSION):
+            from src.workspace.d5_quality_guidance import GUIDANCE_VERSIONS
+
+            if settings.get("continuation_producer") != producer_bindings() or (
+                operation == "workflow" and sealed.get("quality_guidance_revision") not in GUIDANCE_VERSIONS
+            ):
                 raise AdmissionError("continuation_producer_or_guidance_drift")
         elif "quality_guidance_revision" in sealed:
             raise AdmissionError("continuation_guidance_requires_new_scope")
@@ -1090,8 +1098,13 @@ class D5Adapter(QualificationAdapter):
             value = checker_context(sealed, steps[-1]["output"], materials)
         elif phase == "repair":
             if "quality_guidance_revision" in sealed:
-                from src.workspace.d5_quality_guidance import GUIDANCE_VERSION, guidance
-                value["authoring_guidance"] = {"revision": GUIDANCE_VERSION, "text": guidance("repair")}
+                from src.workspace.d5_quality_guidance import guidance
+
+                revision = sealed["quality_guidance_revision"]
+                value["authoring_guidance"] = {
+                    "revision": revision,
+                    "text": guidance("repair", revision=revision, mode=sealed["assistance"]["mode"]),
+                }
             workflow = steps[0]["output"]
             draft, claims = resolve_draft(
                 workflow,

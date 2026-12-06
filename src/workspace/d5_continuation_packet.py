@@ -68,16 +68,21 @@ def plan_digest(p: dict[str, Any]) -> str:
     )
 
 
-def _upgrade(case: dict[str, Any], *, probe: bool) -> dict[str, Any]:
+def _guidance_revision(extension_id: str) -> str:
+    from src.workspace.d5_continuation_authority import EVALUATION_EXTENSION_ID
+    from src.workspace.d5_quality_guidance import GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION
+
+    return TARGETED_GUIDANCE_VERSION if extension_id == EVALUATION_EXTENSION_ID else GUIDANCE_VERSION
+
+
+def _upgrade(case: dict[str, Any], *, probe: bool, guidance_revision: str) -> dict[str, Any]:
     from src.workspace.assistance import capacity, producer_binding
     from src.workspace.d5_adapter import initial_context
     from src.workspace.d5_operations import wire
-    from src.workspace.d5_quality_guidance import GUIDANCE_VERSION
-
     value: dict[str, Any] = deepcopy(case["sealed"])
     value["producer"]["code"] = producer_binding()
     if not probe:
-        value["quality_guidance_revision"] = GUIDANCE_VERSION
+        value["quality_guidance_revision"] = guidance_revision
         value["candidate_initial_wire"] = wire(initial_context(value), ROUTES)
         value["capacity"] = capacity(value)
     return value
@@ -128,7 +133,6 @@ def freeze(
         proposal,
     )
     from src.workspace.d5_freeze import code_bindings
-    from src.workspace.d5_quality_guidance import GUIDANCE_VERSION
 
     if (
         os.environ.get("WORKSPACE_D5_OFFLINE") != "1"
@@ -144,6 +148,7 @@ def freeze(
         evaluation_successor=evaluation_successor,
     )
     snapshot_digest, _, _ = baseline_bindings(extension)
+    guidance_revision = _guidance_revision(extension)
     if _digest(snapshot) != snapshot_digest:
         raise AdmissionError("continuation_exact_snapshot_required")
     old = predecessor()
@@ -158,7 +163,7 @@ def freeze(
         case.update(
             id=key, reference_case_id=prior, protocol_cohort=REVISION, predecessor_packet=BASE
         )
-        case["sealed"] = _upgrade(case, probe=probe)
+        case["sealed"] = _upgrade(case, probe=probe, guidance_revision=guidance_revision)
         if not probe:
             case["wire_digest"] = _digest(case["sealed"]["candidate_initial_wire"])
             cases.append(case)
@@ -186,7 +191,7 @@ def freeze(
         "measurement_cases": [],
         "progression": deepcopy(PROGRESSION),
         "continuation_producer": producer_bindings(),
-        "quality_guidance_revision": GUIDANCE_VERSION,
+        "quality_guidance_revision": guidance_revision,
         "code": code_bindings(),
         "adapter": qualification_producer(),
         "scoring": {
@@ -236,10 +241,11 @@ def verify_packet(p: dict[str, Any]) -> None:
     from src.workspace.d5_behavior_scoring import POLICY
     from src.workspace.d5_freeze import code_bindings
     from src.workspace.d5_operations import wire
-    from src.workspace.d5_quality_guidance import GUIDANCE_VERSION
     from src.workspace.provider_schema_compat import guard
 
     old = predecessor()
+    extension_id = p.get("campaign_extension", {}).get("core", {}).get("extension_id")
+    guidance_revision = _guidance_revision(extension_id)
     if any(p.get(k) != v for k, v in metadata().items()):
         raise AdmissionError("continuation_interpretation_or_ancestry_drift")
     if (
@@ -256,7 +262,7 @@ def verify_packet(p: dict[str, Any]) -> None:
         or p.get("code") != code_bindings()
         or p.get("adapter") != qualification_producer()
         or p.get("continuation_producer") != producer_bindings()
-        or p.get("quality_guidance_revision") != GUIDANCE_VERSION
+        or p.get("quality_guidance_revision") != guidance_revision
         or p.get("human_qualification") is not False
         or len(p.get("cases", [])) != 6
         or len(p.get("probes", [])) != 4
@@ -338,7 +344,7 @@ def verify_packet(p: dict[str, Any]) -> None:
             ):
                 raise AdmissionError("continuation_question_or_selection_drift")
         sealed = current["sealed"]
-        expected = _upgrade(prior, probe=probe)
+        expected = _upgrade(prior, probe=probe, guidance_revision=guidance_revision)
         if sealed != expected:
             raise AdmissionError("continuation_sealed_request_or_source_drift")
         if probe:
@@ -429,8 +435,12 @@ def compile_packet(p: dict[str, Any]) -> dict[str, Any]:
             capacity_policy=p["capacity_policy"],
             repair_located_prose=True,
         ).snapshot()
+        # Historical input digests use the producer that was sealed then.
+        # Live admission independently requires both producers to match current code.
         raw["settings"].update(
-            d5_campaign_revision=REVISION, continuation_producer=p["continuation_producer"]
+            qualification_producer=p["adapter"],
+            d5_campaign_revision=REVISION,
+            continuation_producer=p["continuation_producer"],
         )
         compiled[c["id"]] = {
             "owner": actor,

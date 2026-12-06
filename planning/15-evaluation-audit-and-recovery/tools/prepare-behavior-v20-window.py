@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
 import os
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 
 import src
 from src.workspace.admission import _digest
+from src.workspace.assistance import capacity
 from src.workspace.d5_benchmark import read, write
 from src.workspace.d5_campaign import run
 from src.workspace.d5_comparison_transport import (
@@ -21,7 +24,35 @@ from src.workspace.d5_continuation_packet import authorize_fixture, compile_pack
 from src.workspace.d5_continuation_policy import CASE_MAP
 from src.workspace.d5_continuation_report import markdown
 from src.workspace.d5_fixture import install
+from src.workspace.d5_quality_guidance import TARGETED_GUIDANCE_VERSION
 from tests.d5_campaign_gate import storage
+
+
+def _without_authoring(wire: dict) -> dict:
+    body = deepcopy(wire)
+    context = json.loads(body["messages"][0]["content"])
+    context.pop("authoring_guidance")
+    context["sealed_request"].pop("quality_guidance_revision")
+    body["messages"][0]["content"] = context
+    return body
+
+
+def _confirm_guidance_only(original: dict, current: dict) -> None:
+    before, after = deepcopy(original), deepcopy(current)
+    candidates = []
+    for case in (before, after):
+        sealed = case["sealed"]
+        measured_fields = {"stage_input_bytes_max", "input_bytes_reserved", "offline_token_estimates"}
+        assert sealed["capacity"] == capacity(sealed)
+        for field in measured_fields:
+            sealed["capacity"].pop(field)
+        actual_wire = sealed.pop("candidate_initial_wire")
+        assert case.pop("wire_digest") == _digest(actual_wire)
+        case["sealed"].pop("quality_guidance_revision")
+        candidates.append(actual_wire)
+    assert before == after, "case or evidence changed beyond authoring guide"
+    assert candidates[0] != candidates[1], "draft body must change"
+    assert _without_authoring(candidates[0]) == _without_authoring(candidates[1])
 
 
 def main() -> None:
@@ -77,7 +108,14 @@ def main() -> None:
         for case in (*packet["cases"], *packet["probes"]):
             key = case["id"]
             original = old_cases[key]
-            assert original == case, f"sealed case, source or request drift for {key}"
+            if (
+                args.evaluation_successor
+                and "wire" not in case
+                and original["sealed"]["quality_guidance_revision"] != TARGETED_GUIDANCE_VERSION
+            ):
+                _confirm_guidance_only(original, case)
+            else:
+                assert original == case, f"sealed case, source or request drift for {key}"
             wire = case["wire"] if "wire" in case else case["sealed"]["candidate_initial_wire"]
             count = {
                 name: value
@@ -88,7 +126,7 @@ def main() -> None:
                 "message_digest": _digest(wire),
                 "count_digest": _digest(count),
                 "input_digest": _digest(compiled[key]["input"]),
-                "original_case_exact": True,
+                "original_case_exact": case == original,
             }
         assert old["scoring"] == packet["scoring"]
         if not (args.authentication_successor or args.evaluation_successor):

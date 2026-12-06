@@ -122,3 +122,47 @@ def test_comparison_abstention_keeps_notes_but_notes_cannot_answer():
     )
     with pytest.raises(ValueError, match="source_notes_cannot_answer_comparison"):
         _normalize(value, "research_comparison", policy)
+
+
+@pytest.mark.parametrize("phase", ["draft", "repair"])
+@pytest.mark.parametrize(
+    ("mode", "phrases"),
+    [
+        ("learn", ("perhaps an expected trade-off", "Split findings", "scope or conditions")),
+        ("research", ("same comparative finding", "leave answer_claim_ids empty", "context_claim_ids")),
+    ],
+)
+def test_targeted_guidance_in_actual_sdk_messages(phase, mode, phrases):
+    import json
+    from pathlib import Path
+
+    from src.workspace.d5_adapter import initial_context
+    from src.workspace.d5_benchmark import read
+    from src.workspace.d5_continuation_policy import ROUTES
+    from src.workspace.d5_operations import wire
+    from src.workspace.d5_quality_guidance import TARGETED_GUIDANCE_VERSION
+
+    packet = read(
+        Path("planning/15-evaluation-audit-and-recovery/evidence/behavior-v20/packet.json.gz")
+    )
+    case = next(case for case in packet["cases"] if case["sealed"]["assistance"]["mode"] == mode)
+    sealed = deepcopy(case["sealed"])
+    legacy_wire = case["sealed"]["candidate_initial_wire"]
+    assert wire(initial_context(sealed), ROUTES) == legacy_wire
+    sealed["quality_guidance_revision"] = TARGETED_GUIDANCE_VERSION
+    context = initial_context(sealed)
+    if phase == "repair":
+        context["phase"] = phase
+        context["authoring_guidance"]["text"] = guidance(
+            phase, revision=TARGETED_GUIDANCE_VERSION, mode=mode
+        )
+    body = wire(context, ROUTES)
+    transmitted = json.loads(body["messages"][0]["content"])
+    assert transmitted["authoring_guidance"]["revision"] == TARGETED_GUIDANCE_VERSION
+    for phrase in phrases:
+        assert phrase in transmitted["authoring_guidance"]["text"]
+    assert (body["model"], body["max_tokens"], body["output_config"]) == (
+        legacy_wire["model"], legacy_wire["max_tokens"], legacy_wire["output_config"]
+    )
+    if phase == "repair":
+        assert "In repair, re" in transmitted["authoring_guidance"]["text"]

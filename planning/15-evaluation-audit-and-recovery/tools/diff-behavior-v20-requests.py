@@ -1,0 +1,154 @@
+"""Compare captured SDK mock request bodies without turning fixtures into measurements."""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+from src.workspace.admission import _digest
+from src.workspace.d5_benchmark import read, write
+from src.workspace.d5_quality_guidance import GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION, guidance
+
+
+def _pairs(result: dict[str, Any], case: str) -> list[dict[str, Any]]:
+    contacts = result["raw_results"][case]["contacts"]
+    phases = ("probe",) if len(contacts) == 2 else ("draft", "check", "repair", "recheck")
+    assert len(contacts) == 2 * len(phases)
+    pairs = []
+    for phase, (count, message) in zip(
+        phases, zip(contacts[::2], contacts[1::2], strict=True), strict=True
+    ):
+        assert (count["endpoint"], message["endpoint"]) == ("messages/count_tokens", "messages")
+        assert count["body"] == {
+            k: v for k, v in message["body"].items() if k not in {"max_tokens", "temperature"}
+        }
+        assert count["request_digest"] == _digest(count["body"])
+        assert message["request_digest"] == _digest(message["body"])
+        pairs.append(
+            {
+                "phase": phase,
+                "message": message["body"],
+                "paired_count": count["body"],
+                "message_digest": message["request_digest"],
+                "paired_count_digest": count["request_digest"],
+            }
+        )
+    return pairs
+
+
+def _display(body: dict[str, Any]) -> dict[str, Any]:
+    view = deepcopy(body)
+    view["messages"][0]["content"] = json.loads(view["messages"][0]["content"])
+    return view
+
+
+def _compare(
+    old: dict[str, Any], new: dict[str, Any], mode: str, operation: str
+) -> None:
+    old_view, new_view = _display(old), _display(new)
+    for body, revision in (
+        (old_view, GUIDANCE_VERSION),
+        (new_view, TARGETED_GUIDANCE_VERSION),
+    ):
+        context = body["messages"][0]["content"]
+        assert context["sealed_request"].pop("quality_guidance_revision") == revision
+        if operation in {"draft", "repair"}:
+            assert context.pop("authoring_guidance") == {
+                "revision": revision,
+                "text": guidance(operation, revision=revision, mode=mode),
+            }
+        else:
+            assert "authoring_guidance" not in context
+    assert old_view == new_view, f"unrelated request changes during {operation}"
+
+
+def _lines(wire: dict[str, Any]) -> list[str]:
+    return json.dumps(_display(wire), ensure_ascii=False, sort_keys=True, indent=2).splitlines(
+        keepends=True
+    ) + ["\n"]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--before", required=True, type=Path)
+    parser.add_argument("--after", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+    before = read(args.before / "MOCK-RESULTS.json.gz")
+    after = read(args.after / "MOCK-RESULTS.json.gz")
+    old_packet = read(args.before / "PACKET.json.gz")
+    new_packet = read(args.after / "PACKET.json.gz")
+    sources = {c["id"]: c for c in (*new_packet["cases"], *new_packet["probes"])}
+    assert old_packet["schedule"] == new_packet["schedule"]
+    old_index = read(args.before / "BINDINGS.json")["ordered_requests"]
+    new_index = read(args.after / "BINDINGS.json")["ordered_requests"]
+    captured_before, captured_after, bindings, diff = {}, {}, {}, []
+    for case in new_packet["schedule"]:
+        captured_before[case] = _pairs(before, case)
+        captured_after[case] = _pairs(after, case)
+        rows = []
+        for index, (prior, current) in enumerate(
+            zip(captured_before[case], captured_after[case], strict=True)
+        ):
+            phase = current["phase"]
+            assert prior["phase"] == phase
+            if phase == "probe":
+                assert prior == current
+            else:
+                mode = sources[case]["sealed"]["assistance"]["mode"]
+                _compare(prior["message"], current["message"], mode, phase)
+                _compare(prior["paired_count"], current["paired_count"], mode, phase)
+                assert prior["message_digest"] != current["message_digest"]
+                assert prior["paired_count_digest"] != current["paired_count_digest"]
+            if index == 0:
+                for entry, lookup in ((prior, old_index), (current, new_index)):
+                    assert entry["message_digest"] == lookup[case]["message_digest"]
+                    assert entry["paired_count_digest"] == lookup[case]["count_digest"]
+            rows.append(
+                {
+                    "phase": phase,
+                    "sealed_initial": index == 0,
+                    "before_message": prior["message_digest"],
+                    "after_message": current["message_digest"],
+                    "before_count": prior["paired_count_digest"],
+                    "after_count": current["paired_count_digest"],
+                    "live_input_tokens": None,
+                }
+            )
+            for key in ("message", "paired_count"):
+                diff.extend(
+                    difflib.unified_diff(
+                        _lines(prior[key]), _lines(current[key]),
+                        f"before/{case}/{phase}/{key}", f"after/{case}/{phase}/{key}",
+                    )
+                )
+        bindings[case] = rows
+    assert sum(map(len, bindings.values())) == 28
+    for filename, capture in (
+        ("REQUESTS-BEFORE.json.gz", captured_before),
+        ("REQUESTS-AFTER.json.gz", captured_after),
+    ):
+        write(args.out / filename, {"captured": capture, "mock_transport": True})
+    write(
+        args.out / "PAIRED-COUNT-BINDINGS.json",
+        {
+            "prior_packet": old_packet["packet_digest"],
+            "successor_packet": new_packet["packet_digest"],
+            "mock_transport": True,
+            "binding_note": (
+                "Initial bodies are sealed. Later bodies depend on the actual preceding outputs "
+                "and will be paired and measured afresh. No provider token fit was measured."
+            ),
+            "cases": bindings,
+        },
+    )
+    (args.out / "TRANSMITTED-REQUEST-DIFF.patch").write_text("".join(diff))
+    print("PASS: exact SDK request bodies and 28 paired-count bindings; 4 probes byte-equivalent")
+
+
+if __name__ == "__main__":
+    main()
