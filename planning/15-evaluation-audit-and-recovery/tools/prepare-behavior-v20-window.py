@@ -28,6 +28,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--authentication-successor", action="store_true")
+    parser.add_argument("--compare-packet", type=Path)
     args = parser.parse_args()
     if (
         os.environ.get("ANTHROPIC_API_KEY") != "local-preview-disabled"
@@ -49,15 +51,23 @@ def main() -> None:
     ):
         parser.error("use a new directory under permanent evidence storage")
     args.out.mkdir(mode=0o700)
+    if args.authentication_successor and args.compare_packet is None:
+        parser.error("supply the stopped 401 packet as --compare-packet")
     old = read(
-        Path("planning/15-evaluation-audit-and-recovery/evidence/behavior-v20/packet.json.gz")
+        args.compare_packet
+        or Path("planning/15-evaluation-audit-and-recovery/evidence/behavior-v20/packet.json.gz")
     )
     snapshot = read(args.snapshot)
     # Historical row hashes include PostgreSQL's rendered UTC timestamps.
     os.environ["PGTZ"] = "UTC"
     with storage() as store:
         install(store, snapshot, fixture=True)
-        packet = freeze(store, snapshot, new_window=True)
+        packet = freeze(
+            store,
+            snapshot,
+            new_window=not args.authentication_successor,
+            authentication_successor=args.authentication_successor,
+        )
         compiled = compile_packet(packet)
         old_cases = {case["id"]: case for case in (*old["cases"], *old["probes"])}
         requests = {}
@@ -77,7 +87,9 @@ def main() -> None:
                 "input_digest": _digest(compiled[key]["input"]),
                 "original_case_exact": True,
             }
-        assert old["scoring"] == packet["scoring"] and old["history"] == packet["history"]
+        assert old["scoring"] == packet["scoring"]
+        if not args.authentication_successor:
+            assert old["history"] == packet["history"]
         packet_path = args.out / "PACKET.json.gz"
         write(packet_path, packet)
         write(args.out / "AUTHORIZATION-TEMPLATE.json", template(packet))

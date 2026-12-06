@@ -25,6 +25,21 @@ from src.workspace.qualification_budget import census
 PROGRAM_ID = "research-evaluation-20261105-v1"
 EXTENSION_ID = PROGRAM_ID + "-behavior-v20"
 WINDOW_EXTENSION_ID = EXTENSION_ID + "-window-v1"
+AUTHENTICATION_EXTENSION_ID = EXTENSION_ID + "-401-successor-v1"
+EXTENSION_IDS = (EXTENSION_ID, WINDOW_EXTENSION_ID, AUTHENTICATION_EXTENSION_ID)
+AUTHENTICATION_PROGRAMME_EXPIRY = "2026-12-13T06:35:20+00:00"
+AUTHENTICATION_SNAPSHOT = "bfb4ab2d672d8abe061e2165c51be2304c3a781fbc6ab31d15aa125daafe38c7"
+AUTHENTICATION_MEMBERS = "4effa10cdbe5871168f44153dd815e7c3a65bf874ec4ef9dbb2c8821ef9bd0f0"
+AUTHENTICATION_HISTORY = "509d8334cc0202065968301dcfad14b32ae1e5896e4c513ce0a178e730f1988c"
+STOPPED_AUTHENTICATION = {
+    "scope_id": "d5-bed7cf3d595d6839ff0c6679",
+    "authorization_digest": "ab068a5d51247402fac8e28b436e5cbc56fcfb897b9afd7708d451dfc808a712",
+    "authority_row": "da9bdde89756c435d4eb1015abc97a744b541afa8f56bf35f320deb432f25106",
+    "scope_row": "cc89c90039e5c05c44d221f8196fcdce1726d8b57c8d8144b91964e6ae676d9a",
+    "job_row": "353f84b5f9bc258c6abcc93912c96e62daffe0d2aa7ead1afd59a4d65b79f60b",
+    "case_row": "359de8571b7789d797cab5c75e6618c133523150a00e2a6df06e98636c15dae5",
+    "reservation_row": "b0167745cc731c8c48606eba623dc7402af1627a9544677088589f96f601a998",
+}
 WINDOW_SECONDS = 7 * 24 * 60 * 60
 CAMPAIGN_SECONDS = 24 * 60 * 60
 AUTHORITY_REVISION = "programme-behavior-continuation-v20"
@@ -47,6 +62,13 @@ def window_fields(extension_id: str) -> dict[str, Any]:
             programme_window_seconds_from_approval=WINDOW_SECONDS,
             predecessor_expiry=PROGRAMME_EXPIRY,
         )
+    elif extension_id == AUTHENTICATION_EXTENSION_ID:
+        return {
+            "extension_id": extension_id,
+            "programme_expiry": AUTHENTICATION_PROGRAMME_EXPIRY,
+            "expiry_policy": policy,
+            "stopped_authentication": dict(STOPPED_AUTHENTICATION),
+        }
     elif extension_id != EXTENSION_ID:
         raise AdmissionError("continuation_proposal_policy_or_digest_drift")
     return {
@@ -56,6 +78,34 @@ def window_fields(extension_id: str) -> dict[str, Any]:
     }
 
 
+def baseline_bindings(extension_id: str) -> tuple[str, str, str]:
+    if extension_id == AUTHENTICATION_EXTENSION_ID:
+        return AUTHENTICATION_SNAPSHOT, AUTHENTICATION_MEMBERS, AUTHENTICATION_HISTORY
+    return SNAPSHOT_DIGEST, MEMBERS_DIGEST, HISTORY_DIGEST
+
+
+def validate_authentication_stop(conn: Any) -> None:
+    """Bind the exact stopped scope and its single fully received count rejection."""
+    binding = STOPPED_AUTHENTICATION
+    rows = conn.execute(
+        "SELECT to_jsonb(a),to_jsonb(s),to_jsonb(j),to_jsonb(c),"
+        "to_jsonb(r)||jsonb_build_object('amount',r.amount::text,'workflow',r.workflow::text,"
+        "'judge',r.judge::text,'unknown',r.unknown::text) "
+        "FROM workspace_d5_keyed_continuations a JOIN workspace_d5_scopes s USING (scope_id) "
+        "JOIN workspace_d5_case_runs c USING (scope_id) "
+        "JOIN workspace_generation_jobs j ON j.id=c.job_id "
+        "JOIN workspace_spend_reservations r ON r.job_id=j.id "
+        "WHERE a.extension_id=%s AND a.scope_id=%s AND s.state='stopped' "
+        "AND a.authorization_digest=%s AND NOT EXISTS "
+        "(SELECT 1 FROM workspace_d5_keyed_continuation_revocations v "
+        "WHERE v.extension_id=a.extension_id)",
+        (WINDOW_EXTENSION_ID, binding["scope_id"], binding["authorization_digest"]),
+    ).fetchall()
+    keys = ("authority_row", "scope_row", "job_row", "case_row", "reservation_row")
+    if len(rows) != 1 or tuple(map(_digest, rows[0])) != tuple(binding[k] for k in keys):
+        raise AdmissionError("continuation_stopped_authentication_receipt_drift")
+
+
 def proposal(
     conn: Any,
     program_id: str,
@@ -63,9 +113,24 @@ def proposal(
     snapshot: dict[str, Any],
     *,
     new_window: bool = False,
+    authentication_successor: bool = False,
 ) -> dict[str, Any]:
-    if program_id != PROGRAM_ID or _digest(snapshot) != SNAPSHOT_DIGEST:
-        raise AdmissionError("continuation_exact_52_101_126_snapshot_required")
+    if new_window and authentication_successor:
+        raise AdmissionError("continuation_conflicting_window")
+    extension_id = (
+        AUTHENTICATION_EXTENSION_ID
+        if authentication_successor
+        else WINDOW_EXTENSION_ID
+        if new_window
+        else EXTENSION_ID
+    )
+    snapshot_digest, _, _ = baseline_bindings(extension_id)
+    if program_id != PROGRAM_ID or _digest(snapshot) != snapshot_digest:
+        raise AdmissionError(
+            "continuation_exact_53_101_127_snapshot_required"
+            if authentication_successor
+            else "continuation_exact_52_101_126_snapshot_required"
+        )
     parent = next(
         (r for r in snapshot["recorded_keyed_continuations"] if r["scope_id"] == PARENT_SCOPE), None
     )
@@ -73,7 +138,7 @@ def proposal(
         raise AdmissionError("continuation_exact_stopped_v19_parent_required")
     core = {
         "revision": AUTHORITY_REVISION,
-        **window_fields(WINDOW_EXTENSION_ID if new_window else EXTENSION_ID),
+        **window_fields(extension_id),
         "program_id": program_id,
         "parent_v19": {
             "extension_id": parent["extension_id"],
@@ -87,7 +152,7 @@ def proposal(
             "authorization_digest": snapshot["programme"]["authorization_digest"],
             "row_digest": _digest(snapshot["programme"]),
         },
-        "snapshot_digest": SNAPSHOT_DIGEST,
+        "snapshot_digest": snapshot_digest,
         "basis_members": snapshot["members"],
         "basis": snapshot["history"],
         "retained_exceptions": snapshot["retained_liabilities"],
@@ -106,13 +171,15 @@ def proposal(
 def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
     """Audit the frozen ancestry and baseline before checking registered activity."""
     core = value.get("core", {})
+    extension_id = core.get("extension_id")
+    snapshot_digest, members_digest, history_digest = baseline_bindings(extension_id)
     if (
         value.get("approved") is not False
         or value.get("proposal_digest") != _digest(core)
         or core.get("revision") != AUTHORITY_REVISION
-        or any(core.get(k) != v for k, v in window_fields(core.get("extension_id")).items())
+        or any(core.get(k) != v for k, v in window_fields(extension_id).items())
         or core.get("program_id") != PROGRAM_ID
-        or core.get("snapshot_digest") != SNAPSHOT_DIGEST
+        or core.get("snapshot_digest") != snapshot_digest
         or core.get("limits") != PROGRAM_LIMITS
         or core.get("period_limits") != PERIOD_LIMITS
         or core.get("campaign_limits") != LIMITS
@@ -169,11 +236,13 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
         "row_digest": _digest(ancestor[0]),
     }:
         raise AdmissionError("continuation_programme_ancestor_drift")
+    if extension_id == AUTHENTICATION_EXTENSION_ID:
+        validate_authentication_stop(conn)
     prior_members = core.get("basis_members", [])
     basis = core.get("basis", {})
     if (
-        _digest(prior_members) != MEMBERS_DIGEST
-        or _digest(basis) != HISTORY_DIGEST
+        _digest(prior_members) != members_digest
+        or _digest(basis) != history_digest
         or _digest(core.get("retained_exceptions")) != HOLDS_DIGEST
     ):
         raise AdmissionError("continuation_historical_prefix_or_holds_drift")
@@ -196,7 +265,9 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
     return dict(core)
 
 
-def valid_window(receipt: dict[str, Any], new_window: bool, now: datetime) -> bool:
+def valid_window(
+    receipt: dict[str, Any], new_window: bool, now: datetime, *, fixed_end: str = PROGRAMME_EXPIRY
+) -> bool:
     try:
         start, end, programme_end = (
             datetime.fromisoformat(receipt[key])
@@ -212,7 +283,9 @@ def valid_window(receipt: dict[str, Any], new_window: bool, now: datetime) -> bo
                 or programme_end != start + timedelta(seconds=WINDOW_SECONDS)
             ):
                 return False
-        elif "programme_window_approved" in receipt or programme_end != predecessor_end:
+        elif "programme_window_approved" in receipt or programme_end != datetime.fromisoformat(
+            fixed_end
+        ):
             return False
         return start <= now < end <= min(start + timedelta(seconds=CAMPAIGN_SECONDS), programme_end)
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -263,7 +336,12 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         or receipt.get("scope_id") != "d5-" + digest[:24]
         or receipt.get("members") != ["d5-continuation-" + digest[:16] + "-run"]
         or not transport_ok
-        or not valid_window(receipt, core["extension_id"] == WINDOW_EXTENSION_ID, datetime.now(UTC))
+        or not valid_window(
+            receipt,
+            core["extension_id"] == WINDOW_EXTENSION_ID,
+            datetime.now(UTC),
+            fixed_end=core["programme_expiry"] or PROGRAMME_EXPIRY,
+        )
     ):
         raise AdmissionError("continuation_exact_external_authorization_required")
     expected = receipt.get("source_bindings", {})
@@ -300,9 +378,13 @@ def record_external(
         prior = conn.execute(
             "SELECT extension_id,authorization_digest FROM workspace_d5_keyed_continuations "
             "WHERE extension_id=ANY(%s)",
-            ([EXTENSION_ID, WINDOW_EXTENSION_ID],),
+            (list(EXTENSION_IDS),),
         ).fetchall()
         digest = _digest(receipt)
+        # Only the exact stopped authentication parent may coexist. The
+        # validation below rechecks its journal, scope and original window.
+        if extension_id == AUTHENTICATION_EXTENSION_ID:
+            prior = [row for row in prior if row[0] != WINDOW_EXTENSION_ID]
         if prior:
             if prior != [(extension_id, digest)]:
                 raise AdmissionError("continuation_immutable_no_renewal")
@@ -461,7 +543,7 @@ def revoke_external(
         or not isinstance(core, dict)
         or core.get("revision") != AUTHORITY_REVISION
         or core.get("program_id") != PROGRAM_ID
-        or core.get("extension_id") not in (EXTENSION_ID, WINDOW_EXTENSION_ID)
+        or core.get("extension_id") not in EXTENSION_IDS
         or extension.get("proposal_digest") != _digest(core)
     ):
         raise AdmissionError("continuation_revocation_packet_binding_drift")
@@ -547,8 +629,10 @@ def active(
         "SELECT extension_id,record,authorization_digest,proposal_digest,packet_digest,scope_id,"
         "expires_at,programme_expires_at,predecessor_extension_id,predecessor_authorization_digest "
         "FROM workspace_d5_keyed_continuations WHERE extension_id=ANY(%s)",
-        ([EXTENSION_ID, WINDOW_EXTENSION_ID],),
+        (list(EXTENSION_IDS),),
     ).fetchall()
+    if {row[0] for row in rows} == {WINDOW_EXTENSION_ID, AUTHENTICATION_EXTENSION_ID}:
+        rows = [row for row in rows if row[0] == AUTHENTICATION_EXTENSION_ID]
     if len(rows) > 1:
         raise AdmissionError("continuation_multiple_authorities")
     if not rows:

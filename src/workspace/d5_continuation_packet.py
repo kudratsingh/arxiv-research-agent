@@ -37,6 +37,7 @@ def producer_bindings() -> dict[str, str]:
         "d5_case_isolation.py",
         "d5_behavior_scoring.py",
         "d5_quality_guidance.py",
+        "d5_qualification_secret.py",
     )
     return {
         n: "sha256:" + hashlib.sha256((ROOT / "src/workspace" / n).read_bytes()).hexdigest()
@@ -110,12 +111,22 @@ def metadata() -> dict[str, Any]:
     }
 
 
-def freeze(store: Any, snapshot: dict[str, Any], *, new_window: bool = False) -> dict[str, Any]:
+def freeze(
+    store: Any,
+    snapshot: dict[str, Any],
+    *,
+    new_window: bool = False,
+    authentication_successor: bool = False,
+) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
     from src.workspace.d5_benchmark import check_storage
     from src.workspace.d5_campaign_v19_packet import public_programme_authority, verify_discovery
-    from src.workspace.d5_continuation_authority import SNAPSHOT_DIGEST, proposal
+    from src.workspace.d5_continuation_authority import (
+        AUTHENTICATION_SNAPSHOT,
+        SNAPSHOT_DIGEST,
+        proposal,
+    )
     from src.workspace.d5_freeze import code_bindings
     from src.workspace.d5_quality_guidance import GUIDANCE_VERSION
 
@@ -127,7 +138,8 @@ def freeze(store: Any, snapshot: dict[str, Any], *, new_window: bool = False) ->
     with store.pool.connection() as conn:
         if not conn.execute("SELECT 1 FROM workspace_d5_fixture_marker").fetchone():
             raise AdmissionError("continuation_freeze_fixture_required")
-    if _digest(snapshot) != SNAPSHOT_DIGEST:
+    snapshot_digest = AUTHENTICATION_SNAPSHOT if authentication_successor else SNAPSHOT_DIGEST
+    if _digest(snapshot) != snapshot_digest:
         raise AdmissionError("continuation_exact_snapshot_required")
     old = predecessor()
     check_storage(store, old)
@@ -161,7 +173,7 @@ def freeze(store: Any, snapshot: dict[str, Any], *, new_window: bool = False) ->
         "predecessor_packet": BASE,
         "programme": public_programme_authority(parent),
         "history": snapshot["history"],
-        "snapshot_digest": SNAPSHOT_DIGEST,
+        "snapshot_digest": snapshot_digest,
         "limits": deepcopy(LIMITS),
         "cases": cases,
         "probes": probes,
@@ -200,7 +212,12 @@ def freeze(store: Any, snapshot: dict[str, Any], *, new_window: bool = False) ->
     value.pop("campaign_extension", None)
     with store.pool.connection() as conn:
         value["campaign_extension"] = proposal(
-            conn, value["program_id"], plan_digest(value), snapshot, new_window=new_window
+            conn,
+            value["program_id"],
+            plan_digest(value),
+            snapshot,
+            new_window=new_window,
+            authentication_successor=authentication_successor,
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -211,7 +228,6 @@ def verify_packet(p: dict[str, Any]) -> None:
     from src.workspace.assistance_comparison_contract import schemas
     from src.workspace.d5_adapter import initial_context, qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
-    from src.workspace.d5_continuation_authority import SNAPSHOT_DIGEST
     from src.workspace.d5_freeze import code_bindings
     from src.workspace.d5_operations import wire
     from src.workspace.d5_quality_guidance import GUIDANCE_VERSION
@@ -229,7 +245,6 @@ def verify_packet(p: dict[str, Any]) -> None:
         or p.get("schedule") != list(CASE_MAP)
         or p.get("operation_routes") != ROUTES
         or p.get("operation_deadlines") != DEADLINES
-        or p.get("snapshot_digest") != SNAPSHOT_DIGEST
         or p.get("measurement_cases") != []
         or p.get("progression") != PROGRESSION
         or p.get("code") != code_bindings()
@@ -340,6 +355,9 @@ def verify_packet(p: dict[str, Any]) -> None:
     from src.workspace import d5_continuation_authority as authority
 
     core = p["campaign_extension"]["core"]
+    snapshot_digest, members_digest, history_digest = authority.baseline_bindings(
+        core.get("extension_id")
+    )
     fixed = {
         **authority.window_fields(core.get("extension_id")),
         "revision": authority.AUTHORITY_REVISION,
@@ -356,7 +374,7 @@ def verify_packet(p: dict[str, Any]) -> None:
             "authorization_digest": "6dfa60a072ea45fbd097e1b26b06d27d489d18afaaf57d06d49c5af2a15c7596",
             "row_digest": "e04732bb950b9a1d173aefe6efec97bf8ae19ab917d5186c8d2d1f1f1605013a",
         },
-        "snapshot_digest": authority.SNAPSHOT_DIGEST,
+        "snapshot_digest": snapshot_digest,
         "limits": PROGRAM_LIMITS,
         "period_limits": PERIOD_LIMITS,
         "campaign_limits": LIMITS,
@@ -369,8 +387,9 @@ def verify_packet(p: dict[str, Any]) -> None:
         or p["campaign_extension"]["approved"] is not False
         or set(core) != set(fixed) | {"basis_members", "basis", "retained_exceptions"}
         or any(core.get(k) != v for k, v in fixed.items())
-        or _digest(core["basis_members"]) != authority.MEMBERS_DIGEST
-        or _digest(core["basis"]) != authority.HISTORY_DIGEST
+        or p.get("snapshot_digest") != snapshot_digest
+        or _digest(core["basis_members"]) != members_digest
+        or _digest(core["basis"]) != history_digest
         or _digest(core["retained_exceptions"]) != authority.HOLDS_DIGEST
         or core["basis"] != p["history"]
         or p["campaign_extension"]["proposal_digest"] != _digest(core)
