@@ -122,7 +122,8 @@ def main() -> None:
                 "# Synthetic replay · zero provider contacts\n\n" + markdown(report)
             )
             assert report["stop"] is None, report["stop"]
-            assert list(report["outcomes"]) == list(CASE_MAP)
+            assert list(transports) == list(CASE_MAP)
+            assert set(report["outcomes"]) == set(CASE_MAP)
             assert report["accounting"]["new_scope"]["messages"] == 28
             assert report["accounting"]["new_scope"]["counts"] == 28
             with store.pool.connection() as conn:

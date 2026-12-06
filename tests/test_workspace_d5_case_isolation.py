@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -73,6 +74,31 @@ async def test_v19_still_stops_on_same_evaluation_failure(monkeypatch):
         pytest.skip("preserved owner-local v19 snapshot and disposable test Postgres required")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "local-preview-disabled")
     monkeypatch.setenv("WORKSPACE_D5_OFFLINE", "1")
+    # Replay the stopped v19 behavior inside its original approval period.
+    from src.workspace import (
+        d5_adapter,
+        d5_authorization,
+        d5_campaign_operator,
+        d5_campaign_v19_extension,
+        d5_scope,
+    )
+
+    class ArchivedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = datetime(2026, 11, 17, 0, 45, tzinfo=UTC)
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+    for module in (
+        d5_adapter,
+        d5_authorization,
+        d5_campaign,
+        d5_campaign_operator,
+        d5_campaign_v19_extension,
+        d5_scope,
+    ):
+        monkeypatch.setattr(module, "datetime", ArchivedClock)
+
     with storage() as store:
         packet = setup(store)
         calls = {}
