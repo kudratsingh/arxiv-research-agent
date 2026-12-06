@@ -213,6 +213,7 @@ def test_scope_mismatch_does_not_write_any_operator_record():
 @pytest.mark.integration
 def test_real_operator_revocation_stops_adapter_without_dispatch(fixture_campaign):
     store, packet, compiled = fixture_campaign
+    extension_id = packet["campaign_extension"]["core"]["extension_id"]
     entry = next(iter(compiled.values()))
     owner = entry["owner"]
     with store.pool.connection() as conn:
@@ -226,11 +227,11 @@ def test_real_operator_revocation_stops_adapter_without_dispatch(fixture_campaig
     with store.pool.connection() as conn:
         record = conn.execute(
             "SELECT record FROM workspace_d5_keyed_continuation_revocations WHERE extension_id=%s",
-            (EXTENSION_ID,),
+            (extension_id,),
         ).fetchone()[0]
         assert not conn.execute(
             "SELECT 1 FROM workspace_d5_capacity_revision_revocations WHERE extension_id=%s",
-            (EXTENSION_ID,),
+            (extension_id,),
         ).fetchone()
         with pytest.raises(AdmissionError, match="continuation_revoked_or_receipt_corrupt"):
             active(conn, packet["program_id"], packet["campaign_extension"]["proposal_digest"])
@@ -250,7 +251,7 @@ def test_real_operator_revocation_stops_adapter_without_dispatch(fixture_campaig
         assert (
             conn.execute(
                 "SELECT record FROM workspace_d5_keyed_continuation_revocations WHERE extension_id=%s",
-                (EXTENSION_ID,),
+                (extension_id,),
             ).fetchone()[0]
             == original
         )
@@ -263,8 +264,9 @@ def test_real_expired_authority_only_grant_can_be_revoked_during_producer_drift(
     monkeypatch,
 ):
     store, packet = prepared_campaign
+    extension_id = packet["campaign_extension"]["core"]["extension_id"]
     now = datetime.now(UTC)
-    expiry = min(now + timedelta(hours=2), datetime.fromisoformat(authority.PROGRAMME_EXPIRY))
+    expiry = now + timedelta(hours=2)
     receipt = continuation.template(packet)
     receipt.update(
         approved=True,
@@ -272,6 +274,8 @@ def test_real_expired_authority_only_grant_can_be_revoked_during_producer_drift(
         approved_at=now.isoformat(),
         approval_source="Disposable Postgres test",
         expires_at=expiry.isoformat(),
+        programme_window_approved=True,
+        programme_expires_at=(now + timedelta(seconds=authority.WINDOW_SECONDS)).isoformat(),
         authorization_kind="offline_fixture",
         transport_mode="mock",
         historical_uncertainty_exception_approved=True,
@@ -287,7 +291,7 @@ def test_real_expired_authority_only_grant_can_be_revoked_during_producer_drift(
         old = conn.execute(
             "SELECT record,authorization_digest,expires_at FROM workspace_d5_keyed_continuations "
             "WHERE extension_id=%s",
-            (EXTENSION_ID,),
+            (extension_id,),
         ).fetchone()
 
     class ExpiredClock(datetime):
@@ -309,7 +313,7 @@ def test_real_expired_authority_only_grant_can_be_revoked_during_producer_drift(
     with store.pool.connection() as conn:
         revocation = conn.execute(
             "SELECT record FROM workspace_d5_keyed_continuation_revocations WHERE extension_id=%s",
-            (EXTENSION_ID,),
+            (extension_id,),
         ).fetchone()[0]
         assert revocation["revoked_by"] == "Synthetic operator"
         assert revocation["authorization_digest"] == _digest(receipt)
@@ -318,7 +322,7 @@ def test_real_expired_authority_only_grant_can_be_revoked_during_producer_drift(
         assert (
             conn.execute(
                 "SELECT record FROM workspace_d5_keyed_continuation_revocations WHERE extension_id=%s",
-                (EXTENSION_ID,),
+                (extension_id,),
             ).fetchone()[0]
             == revocation
         )
@@ -326,7 +330,7 @@ def test_real_expired_authority_only_grant_can_be_revoked_during_producer_drift(
             conn.execute(
                 "SELECT record,authorization_digest,expires_at FROM workspace_d5_keyed_continuations "
                 "WHERE extension_id=%s",
-                (EXTENSION_ID,),
+                (extension_id,),
             ).fetchone()
             == old
         )

@@ -18,7 +18,6 @@ from src.workspace.d5_continuation_policy import (
     PERIOD_LIMITS,
     PROFILE,
     PROGRAM_LIMITS,
-    PROGRAMME_EXPIRY,
     PROGRESSION,
     REVISION,
     ROUTES,
@@ -26,6 +25,7 @@ from src.workspace.d5_continuation_policy import (
 
 BASE = "00cc2c78e66fcc58c16a5afcf24db3c5177b6a8940ef2638c07a841edeacf48d"
 ROOT = Path(__file__).resolve().parents[2]
+ARCHIVED_PACKET_DIGEST = "60cf5c83a3553c765993eb8cb2db5aed7bb5e382f9434baf9c893a3c582f4b27"
 
 
 def producer_bindings() -> dict[str, str]:
@@ -110,7 +110,7 @@ def metadata() -> dict[str, Any]:
     }
 
 
-def freeze(store: Any, snapshot: dict[str, Any]) -> dict[str, Any]:
+def freeze(store: Any, snapshot: dict[str, Any], *, new_window: bool = False) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
     from src.workspace.d5_benchmark import check_storage
@@ -200,7 +200,7 @@ def freeze(store: Any, snapshot: dict[str, Any]) -> dict[str, Any]:
     value.pop("campaign_extension", None)
     with store.pool.connection() as conn:
         value["campaign_extension"] = proposal(
-            conn, value["program_id"], plan_digest(value), snapshot
+            conn, value["program_id"], plan_digest(value), snapshot, new_window=new_window
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -341,8 +341,8 @@ def verify_packet(p: dict[str, Any]) -> None:
 
     core = p["campaign_extension"]["core"]
     fixed = {
+        **authority.window_fields(core.get("extension_id")),
         "revision": authority.AUTHORITY_REVISION,
-        "extension_id": authority.EXTENSION_ID,
         "program_id": authority.PROGRAM_ID,
         "parent_v19": {
             "extension_id": metadata()["programme"]["extension_id"],
@@ -361,8 +361,6 @@ def verify_packet(p: dict[str, Any]) -> None:
         "period_limits": PERIOD_LIMITS,
         "campaign_limits": LIMITS,
         "plan_digest": plan_digest(p),
-        "programme_expiry": PROGRAMME_EXPIRY,
-        "expiry_policy": {"campaign_max_seconds_from_approval": 86400, "programme_renewal": False},
         "capacity_change": False,
         "budget_change": False,
     }
@@ -418,10 +416,26 @@ def compile_packet(p: dict[str, Any]) -> dict[str, Any]:
     return compiled
 
 
+def archived_template(p: dict[str, Any]) -> dict[str, Any]:
+    """Inspect only the immutable November packet. It cannot authorize dispatch."""
+    if (
+        p.get("packet_digest") != ARCHIVED_PACKET_DIGEST
+        or _digest({key: value for key, value in p.items() if key != "packet_digest"})
+        != ARCHIVED_PACKET_DIGEST
+    ):
+        raise AdmissionError("continuation_archived_packet_digest_drift")
+    return _template(p)
+
+
 def template(p: dict[str, Any]) -> dict[str, Any]:
+    verify_packet(p)
+    return _template(p)
+
+
+def _template(p: dict[str, Any]) -> dict[str, Any]:
     from src.workspace.d5_authorization import case_bindings
 
-    verify_packet(p)
+    core = p["campaign_extension"]["core"]
     compiled = compile_packet(p)
     return {
         "approved": False,
@@ -449,16 +463,16 @@ def template(p: dict[str, Any]) -> dict[str, Any]:
         "historical_uncertainty_exception_approved": False,
         "programme_limits": PROGRAM_LIMITS,
         "period_limits": PERIOD_LIMITS,
-        "programme_expires_at": PROGRAMME_EXPIRY,
+        "programme_expires_at": core["programme_expiry"],
+        **(
+            {"programme_window_approved": False}
+            if core["expiry_policy"]["programme_renewal"]
+            else {}
+        ),
     }
 
 
-def record(store: Any, p: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
-    from src.workspace.d5_authorization import record_external as scope_record
-    from src.workspace.d5_benchmark import check_storage
-    from src.workspace.d5_continuation_authority import record_external
-    from src.workspace.d5_fixture import prepare_projects
-
+def receipt_matches(p: dict[str, Any], receipt: dict[str, Any]) -> bool:
     expected = template(p)
     mutable = {
         "approved",
@@ -470,9 +484,20 @@ def record(store: Any, p: dict[str, Any], receipt: dict[str, Any]) -> dict[str, 
         "transport_mode",
         "historical_uncertainty_exception_approved",
     }
-    if set(receipt) != set(expected) or any(
-        receipt[k] != expected[k] for k in expected if k not in mutable
-    ):
+    if "programme_window_approved" in expected:
+        mutable.update(("programme_window_approved", "programme_expires_at"))
+    return set(receipt) == set(expected) and all(
+        receipt[k] == expected[k] for k in expected if k not in mutable
+    )
+
+
+def record(store: Any, p: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
+    from src.workspace.d5_authorization import record_external as scope_record
+    from src.workspace.d5_benchmark import check_storage
+    from src.workspace.d5_continuation_authority import record_external
+    from src.workspace.d5_fixture import prepare_projects
+
+    if not receipt_matches(p, receipt):
         raise AdmissionError("continuation_exact_owner_receipt_required")
     # Fail-closed two-phase recording: an authority row alone admits nothing.
     # An identical receipt may resume source/project preparation and scope
@@ -509,13 +534,21 @@ def authorize_fixture(store: Any, p: dict[str, Any]) -> dict[str, Any]:
         raise AdmissionError("continuation_fixture_mock_only")
     value = template(p)
     now = datetime.now(UTC)
+    if "programme_window_approved" in value:
+        seconds = p["campaign_extension"]["core"]["expiry_policy"][
+            "programme_window_seconds_from_approval"
+        ]
+        value.update(
+            programme_window_approved=True,
+            programme_expires_at=(now + timedelta(seconds=seconds)).isoformat(),
+        )
     value.update(
         approved=True,
         approved_by="Synthetic disposable fixture, not owner approval",
         approved_at=now.isoformat(),
         approval_source="Offline fixture only",
         expires_at=min(
-            now + timedelta(hours=23), datetime.fromisoformat(PROGRAMME_EXPIRY)
+            now + timedelta(hours=23), datetime.fromisoformat(value["programme_expires_at"])
         ).isoformat(),
         authorization_kind="offline_fixture",
         transport_mode="mock",

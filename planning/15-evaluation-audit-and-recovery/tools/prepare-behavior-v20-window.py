@@ -1,0 +1,153 @@
+"""Seal and replay a prospective v20 window using only disposable storage."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import os
+import subprocess
+from pathlib import Path
+
+import src
+from src.workspace.admission import _digest
+from src.workspace.d5_benchmark import read, write
+from src.workspace.d5_campaign import run
+from src.workspace.d5_comparison_transport import (
+    ComparisonCampaignTransport,
+    assert_paired_contacts,
+)
+from src.workspace.d5_continuation_packet import authorize_fixture, compile_packet, freeze, template
+from src.workspace.d5_continuation_policy import CASE_MAP
+from src.workspace.d5_continuation_report import markdown
+from src.workspace.d5_fixture import install
+from tests.d5_campaign_gate import storage
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    if (
+        os.environ.get("ANTHROPIC_API_KEY") != "local-preview-disabled"
+        or os.environ.get("WORKSPACE_D5_OFFLINE") != "1"
+        or os.environ.get("WORKSPACE_TEST_POSTGRES_URL")
+        or Path(src.__file__).resolve() != Path.cwd() / "src/__init__.py"
+    ):
+        parser.error(
+            "run from checkout root using the sentinel, offline mode and a fresh automatic Postgres"
+        )
+    dirt = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=no"], text=True
+    )
+    if dirt:
+        parser.error("tracked files must match the application commit")
+    if any(
+        args.out.resolve().is_relative_to(Path(prefix))
+        for prefix in ("/tmp", "/private/tmp", "/private/var/folders")
+    ):
+        parser.error("use a new directory under permanent evidence storage")
+    args.out.mkdir(mode=0o700)
+    old = read(
+        Path("planning/15-evaluation-audit-and-recovery/evidence/behavior-v20/packet.json.gz")
+    )
+    snapshot = read(args.snapshot)
+    # Historical row hashes include PostgreSQL's rendered UTC timestamps.
+    os.environ["PGTZ"] = "UTC"
+    with storage() as store:
+        install(store, snapshot, fixture=True)
+        packet = freeze(store, snapshot, new_window=True)
+        compiled = compile_packet(packet)
+        old_cases = {case["id"]: case for case in (*old["cases"], *old["probes"])}
+        requests = {}
+        for case in (*packet["cases"], *packet["probes"]):
+            key = case["id"]
+            original = old_cases[key]
+            assert original == case, f"sealed case, source or request drift for {key}"
+            wire = case["wire"] if "wire" in case else case["sealed"]["candidate_initial_wire"]
+            count = {
+                name: value
+                for name, value in wire.items()
+                if name not in {"max_tokens", "temperature"}
+            }
+            requests[key] = {
+                "message_digest": _digest(wire),
+                "count_digest": _digest(count),
+                "input_digest": _digest(compiled[key]["input"]),
+                "original_case_exact": True,
+            }
+        assert old["scoring"] == packet["scoring"] and old["history"] == packet["history"]
+        packet_path = args.out / "PACKET.json.gz"
+        write(packet_path, packet)
+        write(args.out / "AUTHORIZATION-TEMPLATE.json", template(packet))
+        write(args.out / "WINDOW-PROPOSAL.json", packet["campaign_extension"])
+        binding = {
+            "application": packet["application_commit"],
+            "packet_digest": packet["packet_digest"],
+            "packet_file_sha256": hashlib.sha256(packet_path.read_bytes()).hexdigest(),
+            "proposal_digest": packet["campaign_extension"]["proposal_digest"],
+            "scope": template(packet)["scope_id"],
+            "snapshot_digest": packet["snapshot_digest"],
+            "archived_predecessor": old["packet_digest"],
+            "ordered_requests": requests,
+            "transport": "MockTransport",
+            "provider_contacts": 0,
+            "provider_spend_USD": "0",
+            "human_review": None,
+        }
+        write(args.out / "BINDINGS.json", binding)
+        receipt = authorize_fixture(store, packet)
+        write(args.out / "SYNTHETIC-ACTIVATION.json", receipt)
+        transports: dict[str, ComparisonCampaignTransport] = {}
+
+        def factory(key: str) -> ComparisonCampaignTransport:
+            if key in transports:
+                raise AssertionError("duplicate dispatch")
+            transports[key] = ComparisonCampaignTransport(CASE_MAP[key], repair_all=True)
+            return transports[key]
+
+        try:
+            report = asyncio.run(
+                run(
+                    store,
+                    packet,
+                    offline=True,
+                    transport_factory=factory,
+                    progress=lambda item: print(item["case_id"], item["state"], flush=True),
+                )
+            )
+            write(args.out / "MOCK-RESULTS.json.gz", report)
+            (args.out / "MOCK-REPORT.md").write_text(
+                "# Synthetic replay · zero provider contacts\n\n" + markdown(report)
+            )
+            assert report["stop"] is None, report["stop"]
+            assert list(report["outcomes"]) == list(CASE_MAP)
+            assert report["accounting"]["new_scope"]["messages"] == 28
+            assert report["accounting"]["new_scope"]["counts"] == 28
+            with store.pool.connection() as conn:
+                for key, handler in transports.items():
+                    adapter = conn.execute(
+                        "SELECT data->'adapter' FROM workspace_generation_jobs WHERE id=%s",
+                        (report["outcomes"][key]["job_id"],),
+                    ).fetchone()[0]
+                    assert_paired_contacts(
+                        adapter, handler, 1 if compiled[key]["stage"] == "D" else 4
+                    )
+            again = asyncio.run(run(store, packet, offline=True, transport_factory=factory))
+            assert again["outcomes"] == report["outcomes"]
+            print("PASS: 10 jobs, 28 mock Messages, 28 exact paired mock counts, no redispatch")
+        finally:
+            with store.pool.connection() as conn:
+                raw = conn.execute(
+                    "SELECT r.case_id,to_jsonb(j),to_jsonb(s) FROM workspace_d5_case_runs r "
+                    "JOIN workspace_generation_jobs j ON j.id=r.job_id "
+                    "JOIN workspace_spend_reservations s ON s.job_id=r.job_id "
+                    "WHERE r.scope_id=%s ORDER BY r.case_id",
+                    (binding["scope"],),
+                ).fetchall()
+            write(args.out / "RAW-MOCK-JOURNALS.json.gz", {"jobs": raw, "fixture_only": True})
+
+
+if __name__ == "__main__":
+    main()

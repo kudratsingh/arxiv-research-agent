@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from src.workspace.admission import _digest
-from src.workspace.d5_continuation_packet import compile_packet, template, verify_packet
+from src.workspace.admission import AdmissionError, _digest
+from src.workspace.d5_continuation_packet import archived_template, compile_packet, verify_packet
 from src.workspace.provider_schema_compat import guard
 
 pytestmark = pytest.mark.unit
@@ -24,7 +24,9 @@ def read(name):
 
 def test_delivered_initial_requests_match_the_protected_runner_and_count_bodies():
     packet = read("packet.json.gz")
-    verify_packet(packet)
+    assert archived_template(packet)["packet_digest"] == packet["packet_digest"]
+    with pytest.raises(AdmissionError, match="frozen_protocol_drift"):
+        verify_packet(packet)
     compiled = compile_packet(packet)
     index = read("REQUEST-INDEX.json")
     assert list(index) == packet["schedule"] == list(compiled)
@@ -46,7 +48,7 @@ def test_delivered_initial_requests_match_the_protected_runner_and_count_bodies(
 def test_shipped_template_has_no_live_approval_and_mock_proof_is_not_quality_credit():
     packet = read("packet.json.gz")
     authorization = read("AUTHORIZATION-TEMPLATE.json")
-    assert authorization == template(packet)
+    assert authorization == archived_template(packet)
     assert authorization["approved"] is False
     assert authorization["expires_at"] is None
     assert authorization["approved_by"] is authorization["approval_source"] is None

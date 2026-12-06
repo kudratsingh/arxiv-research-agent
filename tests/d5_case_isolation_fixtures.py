@@ -125,7 +125,7 @@ def prepared_campaign(monkeypatch):
     with storage() as store:
         snapshot = read(CONTINUATION_SNAPSHOT)
         install(store, snapshot, fixture=True)
-        yield store, freeze(store, snapshot)
+        yield store, freeze(store, snapshot, new_window=True)
 
 
 @pytest.fixture

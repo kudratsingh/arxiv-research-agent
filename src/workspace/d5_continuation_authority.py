@@ -24,6 +24,9 @@ from src.workspace.qualification_budget import census
 
 PROGRAM_ID = "research-evaluation-20261105-v1"
 EXTENSION_ID = PROGRAM_ID + "-behavior-v20"
+WINDOW_EXTENSION_ID = EXTENSION_ID + "-window-v1"
+WINDOW_SECONDS = 7 * 24 * 60 * 60
+CAMPAIGN_SECONDS = 24 * 60 * 60
 AUTHORITY_REVISION = "programme-behavior-continuation-v20"
 SNAPSHOT_DIGEST = "c6469eb57e44aec05237225198e0da266df15e3e187ce6cc4e8292d0535a776e"
 PARENT_SCOPE = "d5-00cc2c78e66fcc58c16a5afc"
@@ -34,8 +37,32 @@ MEMBERS_DIGEST = "d082b73cc6a0f55c47cf55bd9b3d87ac643cbe633e320dad80a585814b06ac
 HOLDS_DIGEST = "a0b28c5adb2a224a499af5a69d984b8a8bd2bbd057d51c2a4b729c4851f799bd"
 
 
+def window_fields(extension_id: str) -> dict[str, Any]:
+    policy: dict[str, Any] = {
+        "campaign_max_seconds_from_approval": CAMPAIGN_SECONDS,
+        "programme_renewal": extension_id == WINDOW_EXTENSION_ID,
+    }
+    if extension_id == WINDOW_EXTENSION_ID:
+        policy.update(
+            programme_window_seconds_from_approval=WINDOW_SECONDS,
+            predecessor_expiry=PROGRAMME_EXPIRY,
+        )
+    elif extension_id != EXTENSION_ID:
+        raise AdmissionError("continuation_proposal_policy_or_digest_drift")
+    return {
+        "extension_id": extension_id,
+        "programme_expiry": None if extension_id == WINDOW_EXTENSION_ID else PROGRAMME_EXPIRY,
+        "expiry_policy": policy,
+    }
+
+
 def proposal(
-    conn: Any, program_id: str, plan_digest: str, snapshot: dict[str, Any]
+    conn: Any,
+    program_id: str,
+    plan_digest: str,
+    snapshot: dict[str, Any],
+    *,
+    new_window: bool = False,
 ) -> dict[str, Any]:
     if program_id != PROGRAM_ID or _digest(snapshot) != SNAPSHOT_DIGEST:
         raise AdmissionError("continuation_exact_52_101_126_snapshot_required")
@@ -46,7 +73,7 @@ def proposal(
         raise AdmissionError("continuation_exact_stopped_v19_parent_required")
     core = {
         "revision": AUTHORITY_REVISION,
-        "extension_id": EXTENSION_ID,
+        **window_fields(WINDOW_EXTENSION_ID if new_window else EXTENSION_ID),
         "program_id": program_id,
         "parent_v19": {
             "extension_id": parent["extension_id"],
@@ -68,8 +95,6 @@ def proposal(
         "period_limits": PERIOD_LIMITS,
         "campaign_limits": LIMITS,
         "plan_digest": plan_digest,
-        "programme_expiry": PROGRAMME_EXPIRY,
-        "expiry_policy": {"campaign_max_seconds_from_approval": 86400, "programme_renewal": False},
         "capacity_change": False,
         "budget_change": False,
     }
@@ -85,15 +110,12 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
         value.get("approved") is not False
         or value.get("proposal_digest") != _digest(core)
         or core.get("revision") != AUTHORITY_REVISION
-        or core.get("extension_id") != EXTENSION_ID
+        or any(core.get(k) != v for k, v in window_fields(core.get("extension_id")).items())
         or core.get("program_id") != PROGRAM_ID
         or core.get("snapshot_digest") != SNAPSHOT_DIGEST
         or core.get("limits") != PROGRAM_LIMITS
         or core.get("period_limits") != PERIOD_LIMITS
         or core.get("campaign_limits") != LIMITS
-        or core.get("programme_expiry") != PROGRAMME_EXPIRY
-        or core.get("expiry_policy")
-        != {"campaign_max_seconds_from_approval": 86400, "programme_renewal": False}
         or core.get("capacity_change") is not False
         or core.get("budget_change") is not False
         or not isinstance(core.get("plan_digest"), str)
@@ -174,21 +196,35 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
     return dict(core)
 
 
+def valid_window(receipt: dict[str, Any], new_window: bool, now: datetime) -> bool:
+    try:
+        start, end, programme_end = (
+            datetime.fromisoformat(receipt[key])
+            for key in ("approved_at", "expires_at", "programme_expires_at")
+        )
+        if any(value.utcoffset() != timedelta(0) for value in (start, end, programme_end)):
+            return False
+        predecessor_end = datetime.fromisoformat(PROGRAMME_EXPIRY)
+        if new_window:
+            if (
+                receipt.get("programme_window_approved") is not True
+                or start < predecessor_end
+                or programme_end != start + timedelta(seconds=WINDOW_SECONDS)
+            ):
+                return False
+        elif "programme_window_approved" in receipt or programme_end != predecessor_end:
+            return False
+        return start <= now < end <= min(start + timedelta(seconds=CAMPAIGN_SECONDS), programme_end)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_continuation_packet import producer_bindings
     from src.workspace.d5_freeze import code_bindings
 
     core = validate_proposal(conn, receipt.get("campaign_extension", {}), fresh=fresh)
-    try:
-        start, end = (datetime.fromisoformat(receipt[k]) for k in ("approved_at", "expires_at"))
-        valid_time = all(
-            t.tzinfo and t.utcoffset() == timedelta(0) for t in (start, end)
-        ) and start <= datetime.now(UTC) < end <= min(
-            start + timedelta(hours=24), datetime.fromisoformat(PROGRAMME_EXPIRY)
-        )
-    except (KeyError, TypeError, ValueError):
-        valid_time = False
     fixture = bool(conn.execute("SELECT 1 FROM workspace_d5_fixture_marker").fetchone())
     import os
 
@@ -214,7 +250,6 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         or receipt.get("limits") != LIMITS
         or receipt.get("programme_limits") != PROGRAM_LIMITS
         or receipt.get("period_limits") != PERIOD_LIMITS
-        or receipt.get("programme_expires_at") != PROGRAMME_EXPIRY
         or receipt.get("capacity_amendment_approved") is not False
         or receipt.get("budget_adjustment_approved") is not False
         or receipt.get("historical_uncertainty_exception_approved") is not True
@@ -228,7 +263,7 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         or receipt.get("scope_id") != "d5-" + digest[:24]
         or receipt.get("members") != ["d5-continuation-" + digest[:16] + "-run"]
         or not transport_ok
-        or not valid_time
+        or not valid_window(receipt, core["extension_id"] == WINDOW_EXTENSION_ID, datetime.now(UTC))
     ):
         raise AdmissionError("continuation_exact_external_authorization_required")
     expected = receipt.get("source_bindings", {})
@@ -253,35 +288,26 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
 def record_external(
     store: Any, receipt: dict[str, Any], *, packet: dict[str, Any]
 ) -> dict[str, Any]:
-    from src.workspace.d5_continuation_packet import template
+    from src.workspace.d5_continuation_packet import receipt_matches
 
-    expected = template(packet)
-    mutable = {
-        "approved",
-        "approved_by",
-        "approved_at",
-        "approval_source",
-        "expires_at",
-        "authorization_kind",
-        "transport_mode",
-        "historical_uncertainty_exception_approved",
-    }
-    if set(expected) != set(receipt) or any(
-        expected[k] != receipt[k] for k in expected if k not in mutable
-    ):
+    if not receipt_matches(packet, receipt):
         raise AdmissionError("continuation_exact_verified_packet_required")
+    extension_id = packet["campaign_extension"]["core"]["extension_id"]
     with store.pool.connection() as conn:
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("evaluation:" + PROGRAM_ID,)
         )
         prior = conn.execute(
-            "SELECT authorization_digest FROM workspace_d5_keyed_continuations WHERE extension_id=%s",
-            (EXTENSION_ID,),
-        ).fetchone()
+            "SELECT extension_id,authorization_digest FROM workspace_d5_keyed_continuations "
+            "WHERE extension_id=ANY(%s)",
+            ([EXTENSION_ID, WINDOW_EXTENSION_ID],),
+        ).fetchall()
         digest = _digest(receipt)
         if prior:
+            if prior != [(extension_id, digest)]:
+                raise AdmissionError("continuation_immutable_no_renewal")
             found = active(conn, PROGRAM_ID, receipt["campaign_extension"]["proposal_digest"])
-            if prior[0] != digest or found is None or found[0] != receipt:
+            if found is None or found[0] != receipt:
                 raise AdmissionError("continuation_immutable_no_renewal")
             return {"authorization_digest": digest, "duplicate": True, "provider_contacts": 0}
         core = _validate_receipt(conn, receipt, fresh=True)
@@ -290,7 +316,7 @@ def record_external(
             "INSERT INTO workspace_d5_keyed_continuations(program_id,revision,extension_id,predecessor_extension_id,predecessor_authorization_digest,proposal_digest,authorization_digest,packet_digest,scope_id,record,expires_at,programme_expires_at) VALUES(%s,8,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (
                 PROGRAM_ID,
-                EXTENSION_ID,
+                extension_id,
                 ancestor["extension_id"],
                 ancestor["authorization_digest"],
                 receipt["campaign_extension"]["proposal_digest"],
@@ -299,7 +325,7 @@ def record_external(
                 receipt["scope_id"],
                 Jsonb(receipt),
                 datetime.fromisoformat(receipt["expires_at"]),
-                datetime.fromisoformat(PROGRAMME_EXPIRY),
+                datetime.fromisoformat(receipt["programme_expires_at"]),
             ),
         )
     return {
@@ -435,11 +461,12 @@ def revoke_external(
         or not isinstance(core, dict)
         or core.get("revision") != AUTHORITY_REVISION
         or core.get("program_id") != PROGRAM_ID
-        or core.get("extension_id") != EXTENSION_ID
+        or core.get("extension_id") not in (EXTENSION_ID, WINDOW_EXTENSION_ID)
         or extension.get("proposal_digest") != _digest(core)
     ):
         raise AdmissionError("continuation_revocation_packet_binding_drift")
 
+    extension_id = core["extension_id"]
     with store.pool.connection() as conn:
         # Match admission's lock order if a scope already exists. The scope
         # lock can also be acquired before phase two registers the row.
@@ -451,7 +478,7 @@ def revoke_external(
             "SELECT program_id,record,authorization_digest,proposal_digest,packet_digest,scope_id,"
             "expires_at,programme_expires_at,predecessor_extension_id,predecessor_authorization_digest "
             "FROM workspace_d5_keyed_continuations WHERE extension_id=%s FOR UPDATE",
-            (EXTENSION_ID,),
+            (extension_id,),
         ).fetchone()
         if not row:
             raise AdmissionError("continuation_revocation_recorded_grant_required")
@@ -492,7 +519,7 @@ def revoke_external(
             "INSERT INTO workspace_d5_keyed_continuation_revocations "
             "VALUES(%s,%s,clock_timestamp()) ON CONFLICT DO NOTHING",
             (
-                EXTENSION_ID,
+                extension_id,
                 Jsonb(
                     {
                         "revoked_by": approved_by.strip(),
@@ -516,13 +543,30 @@ def active(
         or not conn.execute("SELECT to_regclass('workspace_d5_keyed_continuations')").fetchone()[0]
     ):
         return None
-    row = conn.execute(
-        "SELECT record,authorization_digest,proposal_digest,packet_digest,scope_id,expires_at,programme_expires_at,predecessor_extension_id,predecessor_authorization_digest FROM workspace_d5_keyed_continuations WHERE extension_id=%s",
-        (EXTENSION_ID,),
-    ).fetchone()
-    if not row or required is not None and required != row[2]:
+    rows = conn.execute(
+        "SELECT extension_id,record,authorization_digest,proposal_digest,packet_digest,scope_id,"
+        "expires_at,programme_expires_at,predecessor_extension_id,predecessor_authorization_digest "
+        "FROM workspace_d5_keyed_continuations WHERE extension_id=ANY(%s)",
+        ([EXTENSION_ID, WINDOW_EXTENSION_ID],),
+    ).fetchall()
+    if len(rows) > 1:
+        raise AdmissionError("continuation_multiple_authorities")
+    if not rows:
         return None
-    receipt, digest, pdigest, packet, scope, expiry, end, ancestor_id, ancestor_digest = row
+    (
+        extension_id,
+        receipt,
+        digest,
+        pdigest,
+        packet,
+        scope,
+        expiry,
+        end,
+        ancestor_id,
+        ancestor_digest,
+    ) = rows[0]
+    if required is not None and required != pdigest:
+        return None
     core = _validate_receipt(conn, receipt, fresh=False)
     if (
         _digest(receipt) != digest
@@ -530,12 +574,13 @@ def active(
         or receipt["packet_digest"] != packet
         or receipt["scope_id"] != scope
         or datetime.fromisoformat(receipt["expires_at"]) != expiry
-        or datetime.fromisoformat(PROGRAMME_EXPIRY) != end
+        or core["extension_id"] != extension_id
+        or datetime.fromisoformat(receipt["programme_expires_at"]) != end
         or ancestor_id != core["capacity_ancestor"]["extension_id"]
         or ancestor_digest != core["capacity_ancestor"]["authorization_digest"]
         or conn.execute(
             "SELECT 1 FROM workspace_d5_keyed_continuation_revocations WHERE extension_id=%s",
-            (EXTENSION_ID,),
+            (extension_id,),
         ).fetchone()
     ):
         raise AdmissionError("continuation_revoked_or_receipt_corrupt")

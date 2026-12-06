@@ -86,6 +86,11 @@ def frozen():
 def frozen_packet(request):
     if PUBLIC_PACKET.is_file():
         packet = read(PUBLIC_PACKET)
+        # Use current code for admission mutations. The original bytes remain
+        # independently verified as an archive and are inadmissible for dispatch.
+        continuation.archived_template(packet)
+        packet["continuation_producer"] = continuation.producer_bindings()
+        rehash(packet)
         continuation.verify_packet(packet)
         return packet
     if os.environ.get("CI", "").lower() in {"1", "true"}:
@@ -625,3 +630,125 @@ def test_order_requires_terminal_predecessors_and_both_development_contracts(mon
     assert terminal_audits == [(conn, scope["id"], scope["cases"])] * 3
     with pytest.raises(AdmissionError, match="continuation_schedule_binding_drift"):
         policy.guard_order(conn, scope, "unbound")
+
+
+WINDOW_START = datetime(2026, 12, 6, 5, tzinfo=UTC)
+
+
+def window_receipt(packet):
+    return {
+        **approved_receipt(packet),
+        "approved_at": WINDOW_START.isoformat(),
+        "expires_at": (WINDOW_START + timedelta(hours=24)).isoformat(),
+        "programme_expires_at": (WINDOW_START + timedelta(days=7)).isoformat(),
+        "programme_window_approved": True,
+    }
+
+
+@pytest.mark.unit
+def test_new_window_changes_authority_without_changing_initial_requests(frozen_packet):
+    successor = deepcopy(frozen_packet)
+    successor["campaign_extension"]["core"].update(
+        authority.window_fields(authority.WINDOW_EXTENSION_ID)
+    )
+    rehash(successor)
+    continuation.verify_packet(successor)
+    proposed = continuation.template(successor)
+    assert proposed["approved"] is proposed["programme_window_approved"] is False
+    assert proposed["programme_expires_at"] is None
+    assert successor["cases"] == frozen_packet["cases"]
+    assert successor["probes"] == frozen_packet["probes"]
+    assert successor["history"] == frozen_packet["history"]
+    assert proposed["packet_digest"] != frozen_packet["packet_digest"]
+    assert proposed["scope_id"] != continuation.template(frozen_packet)["scope_id"]
+    successor["campaign_extension"]["core"]["expiry_policy"][
+        "programme_window_seconds_from_approval"
+    ] += 1
+    rehash(successor)
+    with pytest.raises(AdmissionError, match="authority_binding_drift"):
+        continuation.verify_packet(successor)
+
+
+@pytest.mark.unit
+def test_window_valid_only_with_bound_times_and_explicit_approval(frozen_packet):
+    receipt = window_receipt(frozen_packet)
+    assert authority.valid_window(receipt, True, WINDOW_START)
+    assert not authority.valid_window(receipt, False, WINDOW_START)
+    for changed in (
+        {"programme_window_approved": False},
+        {"programme_expires_at": (WINDOW_START + timedelta(days=8)).isoformat()},
+        {
+            "programme_expires_at": (WINDOW_START + timedelta(days=7))
+            .replace(tzinfo=None)
+            .isoformat()
+        },
+        {"expires_at": (WINDOW_START + timedelta(hours=24, seconds=1)).isoformat()},
+        {
+            "approved_at": NOW.isoformat(),
+            "programme_expires_at": (NOW + timedelta(days=7)).isoformat(),
+        },
+        {"programme_expires_at": "invalid"},
+    ):
+        assert not authority.valid_window({**receipt, **changed}, True, WINDOW_START)
+    assert not authority.valid_window(receipt, True, WINDOW_START - timedelta(seconds=1))
+    assert not authority.valid_window(receipt, True, WINDOW_START + timedelta(hours=24))
+
+
+@pytest.mark.integration
+def test_new_window_append_only_no_renewal_no_old_scope_replay(frozen, monkeypatch):
+    legacy_store, legacy_packet, snapshot = frozen
+    with disposable_ledger(snapshot) as store:
+
+        class DecemberClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return WINDOW_START.astimezone(tz) if tz else WINDOW_START.replace(tzinfo=None)
+
+        monkeypatch.setattr(authority, "datetime", DecemberClock)
+        monkeypatch.setattr(continuation, "datetime", DecemberClock)
+        monkeypatch.setattr(d5_authorization, "datetime", DecemberClock)
+        packet = continuation.freeze(store, snapshot, new_window=True)
+        receipt = window_receipt(packet)
+        with pytest.raises(AdmissionError, match="exact_external_authorization"):
+            authority.record_external(
+                store, {**receipt, "programme_window_approved": False}, packet=packet
+            )
+        with pytest.raises(AdmissionError, match="exact_external_authorization"):
+            authority.record_external(store, approved_receipt(legacy_packet), packet=legacy_packet)
+        assert continuation.record(store, packet, receipt)["activation"]["duplicate"] is False
+        assert continuation.record(store, packet, receipt)["activation"]["duplicate"] is True
+        with pytest.raises(AdmissionError, match="immutable_no_renewal"):
+            authority.record_external(
+                store,
+                {**receipt, "expires_at": (WINDOW_START + timedelta(hours=23)).isoformat()},
+                packet=packet,
+            )
+        with pytest.raises(AdmissionError, match="immutable_no_renewal"):
+            authority.record_external(store, approved_receipt(legacy_packet), packet=legacy_packet)
+        with store.pool.connection() as conn:
+            current, core = authority.active(conn, authority.PROGRAM_ID)
+            assert current == receipt
+            assert core["retained_exceptions"] == snapshot["retained_liabilities"]
+            assert core["basis"] == snapshot["history"]
+            assert (
+                authority.active(
+                    conn,
+                    authority.PROGRAM_ID,
+                    legacy_packet["campaign_extension"]["proposal_digest"],
+                )
+                is None
+            )
+            assert conn.execute(
+                "SELECT count(*) FROM workspace_d5_keyed_continuations WHERE extension_id=%s",
+                (authority.EXTENSION_ID,),
+            ).fetchone() == (0,)
+        assert authority.revoke_external(store, packet, receipt)["revoked"] is True
+        with store.pool.connection() as conn, pytest.raises(AdmissionError, match="revoked"):
+            authority.active(conn, authority.PROGRAM_ID)
+    with legacy_store.pool.connection() as conn:
+        assert (
+            authority.active(
+                conn, authority.PROGRAM_ID, packet["campaign_extension"]["proposal_digest"]
+            )
+            is None
+        )
