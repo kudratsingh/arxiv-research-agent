@@ -342,6 +342,8 @@ def prepare_input(
         ]
     if "quality_guidance_revision" in sealed:
         compact["quality_guidance_revision"] = sealed["quality_guidance_revision"]
+    if "checker_guidance_revision" in sealed:
+        compact["checker_guidance_revision"] = sealed["checker_guidance_revision"]
     compact["candidate_initial_wire_digest"] = _digest(sealed["candidate_initial_wire"])
     compact["full_preview_digest"] = _digest(sealed)
     probe_context = None
@@ -636,6 +638,18 @@ def checker_context(
                 value["quality_rubric"]["comparison"] = (
                     "Independently assess the meaning of comparative answer claims, not just citation resolution or declared roles. Common benchmark absence alone does not invalidate a qualitative method contrast. Performance superiority requires compatible evaluation evidence. Missing or incompatible bases must block support/coverage acceptance."
                 )
+            if "checker_guidance_revision" in sealed:
+                from src.workspace.d5_quality_guidance import (
+                    CHECKER_COVERAGE,
+                    CHECKER_GUIDANCE_VERSION,
+                    CHECKER_PROSE,
+                )
+
+                if sealed["checker_guidance_revision"] != CHECKER_GUIDANCE_VERSION:
+                    raise AdmissionError("continuation_checker_guidance_revision_drift")
+                value["checker_guidance_revision"] = CHECKER_GUIDANCE_VERSION
+                value["quality_rubric"]["coverage"] += " " + CHECKER_COVERAGE
+                value["quality_rubric"]["prose"] += " " + CHECKER_PROSE
             value["output_schema"] = consistent_checks.schemas(value)["wire"]
     return value
 
@@ -820,7 +834,7 @@ class D5Adapter(QualificationAdapter):
                 operation == "workflow" and sealed.get("quality_guidance_revision") not in GUIDANCE_VERSIONS
             ):
                 raise AdmissionError("continuation_producer_or_guidance_drift")
-        elif "quality_guidance_revision" in sealed:
+        elif {"quality_guidance_revision", "checker_guidance_revision"} & sealed.keys():
             raise AdmissionError("continuation_guidance_requires_new_scope")
         from src.workspace.assistance_consistency_contract import enabled as consistency_enabled
 

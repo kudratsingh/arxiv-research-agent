@@ -24,7 +24,7 @@ from src.workspace.d5_continuation_packet import authorize_fixture, compile_pack
 from src.workspace.d5_continuation_policy import CASE_MAP
 from src.workspace.d5_continuation_report import markdown
 from src.workspace.d5_fixture import install
-from src.workspace.d5_quality_guidance import TARGETED_GUIDANCE_VERSION
+from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION
 from tests.d5_campaign_gate import storage
 
 
@@ -42,7 +42,11 @@ def _confirm_guidance_only(original: dict, current: dict) -> None:
     candidates = []
     for case in (before, after):
         sealed = case["sealed"]
-        measured_fields = {"stage_input_bytes_max", "input_bytes_reserved", "offline_token_estimates"}
+        measured_fields = {
+            "stage_input_bytes_max",
+            "input_bytes_reserved",
+            "offline_token_estimates",
+        }
         assert sealed["capacity"] == capacity(sealed)
         for field in measured_fields:
             sealed["capacity"].pop(field)
@@ -62,6 +66,7 @@ def main() -> None:
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument("--authentication-successor", action="store_true")
     variants.add_argument("--evaluation-successor", action="store_true")
+    variants.add_argument("--checker-routing-successor", action="store_true")
     parser.add_argument("--compare-packet", type=Path)
     args = parser.parse_args()
     if (
@@ -84,7 +89,10 @@ def main() -> None:
     ):
         parser.error("use a new directory under permanent evidence storage")
     args.out.mkdir(mode=0o700)
-    if (args.authentication_successor or args.evaluation_successor) and args.compare_packet is None:
+    successor = (
+        args.authentication_successor or args.evaluation_successor or args.checker_routing_successor
+    )
+    if successor and args.compare_packet is None:
         parser.error("supply the exact stopped predecessor packet as --compare-packet")
     old = read(
         args.compare_packet
@@ -98,9 +106,10 @@ def main() -> None:
         packet = freeze(
             store,
             snapshot,
-            new_window=not (args.authentication_successor or args.evaluation_successor),
+            new_window=not successor,
             authentication_successor=args.authentication_successor,
             evaluation_successor=args.evaluation_successor,
+            checker_routing_successor=args.checker_routing_successor,
         )
         compiled = compile_packet(packet)
         old_cases = {case["id"]: case for case in (*old["cases"], *old["probes"])}
@@ -108,7 +117,11 @@ def main() -> None:
         for case in (*packet["cases"], *packet["probes"]):
             key = case["id"]
             original = old_cases[key]
-            if (
+            if args.checker_routing_successor and "wire" not in case:
+                prior = deepcopy(case)
+                assert prior["sealed"].pop("checker_guidance_revision") == CHECKER_GUIDANCE_VERSION
+                assert prior == original, f"non-checker request binding changed for {key}"
+            elif (
                 args.evaluation_successor
                 and "wire" not in case
                 and original["sealed"]["quality_guidance_revision"] != TARGETED_GUIDANCE_VERSION
@@ -129,7 +142,7 @@ def main() -> None:
                 "original_case_exact": case == original,
             }
         assert old["scoring"] == packet["scoring"]
-        if not (args.authentication_successor or args.evaluation_successor):
+        if not successor:
             assert old["history"] == packet["history"]
         packet_path = args.out / "PACKET.json.gz"
         write(packet_path, packet)
@@ -175,7 +188,7 @@ def main() -> None:
                 "# Synthetic replay · zero provider contacts\n\n" + markdown(report)
             )
             assert report["stop"] is None, report["stop"]
-            assert list(transports) == list(CASE_MAP)
+            assert list(transports) == packet["schedule"]
             assert set(report["outcomes"]) == set(CASE_MAP)
             assert report["accounting"]["new_scope"]["messages"] == 28
             assert report["accounting"]["new_scope"]["counts"] == 28
@@ -188,7 +201,7 @@ def main() -> None:
                     assert_paired_contacts(
                         adapter, handler, 1 if compiled[key]["stage"] == "D" else 4
                     )
-            if args.evaluation_successor:
+            if args.evaluation_successor or args.checker_routing_successor:
                 from decimal import Decimal
 
                 from src.workspace.admission import AdmissionError
@@ -198,13 +211,14 @@ def main() -> None:
                 )
                 from src.workspace.qualification_budget import guard
 
+                cap = 67 if args.checker_routing_successor else 65
                 scope = template(packet)["scope_id"]
                 owner = next(iter(compiled.values()))["owner"]
                 with store.pool.connection() as conn:
                     validate_development_stop(conn)
                     receipt, core = active(conn, packet["program_id"])
                     assert receipt["scope_id"] == scope
-                    assert core["limits"]["new_jobs"] == 65
+                    assert core["limits"]["new_jobs"] == cap
                     policy = conn.execute(
                         "SELECT data FROM workspace_budget_policies WHERE owner=%s", (owner,)
                     ).fetchone()[0]
@@ -213,9 +227,9 @@ def main() -> None:
                     except AdmissionError as error:
                         assert str(error) == "program_job_cap_exceeded"
                     else:
-                        raise AssertionError("programme job 66 was not refused")
-                assert report["accounting"]["cumulative"]["funded_programme_jobs"] == 65
-                print("PASS: job 65 admitted under the sealed amendment; job 66 refused")
+                        raise AssertionError(f"programme job {cap + 1} was not refused")
+                assert report["accounting"]["cumulative"]["funded_programme_jobs"] == cap
+                print(f"PASS: job {cap} admitted under the sealed amendment; job {cap + 1} refused")
             again = asyncio.run(run(store, packet, offline=True, transport_factory=factory))
             assert again["outcomes"] == report["outcomes"]
             print("PASS: 10 jobs, 28 mock Messages, 28 exact paired mock counts, no redispatch")

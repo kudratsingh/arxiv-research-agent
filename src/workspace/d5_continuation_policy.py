@@ -46,6 +46,33 @@ PROGRESSION = {
 }
 
 
+CHECKER_FIRST_PROGRESSION = {
+    **PROGRESSION,
+    "revision": "checker-first-metered-isolation-v20.3",
+    "probes": (
+        "Run the four frozen checker batches first, in order, under their own "
+        "authorization, binding, metering and complete-response gates. A global stop "
+        "still ends all dispatch. Probe outcomes do not satisfy development contracts."
+    ),
+}
+
+
+def selected_policy(extension_id: str) -> tuple[list[str], dict[str, Any]]:
+    from src.workspace.d5_continuation_authority import CHECKER_ROUTING_EXTENSION_ID
+
+    order = list(CASE_MAP)
+    if extension_id == CHECKER_ROUTING_EXTENSION_ID:
+        return order[6:] + order[:6], CHECKER_FIRST_PROGRESSION
+    return order, PROGRESSION
+
+
+def requires_development(receipt: dict[str, Any], stage: str) -> bool:
+    from src.workspace.d5_continuation_authority import CHECKER_ROUTING_EXTENSION_ID
+
+    extension_id = receipt.get("campaign_extension", {}).get("core", {}).get("extension_id")
+    return stage != "B" and not (stage == "D" and extension_id == CHECKER_ROUTING_EXTENSION_ID)
+
+
 def enabled(settings: dict[str, Any]) -> bool:
     return settings.get("d5_campaign_revision") == REVISION
 
@@ -57,12 +84,16 @@ def registration(
     from src.workspace.d5_campaign_extension import validate_scope
     from src.workspace.d5_capacity_policy import POLICY
 
+    extension_id = receipt.get("campaign_extension", {}).get("core", {}).get("extension_id")
+    order, _ = selected_policy(extension_id)
     if (
         receipt.get("campaign_revision") != REVISION
         or receipt.get("limits") != LIMITS
         or receipt.get("stages") != ["B", "C", "D"]
-        or list(compiled) != list(CASE_MAP)
-        or receipt.get("case_order") != list(CASE_MAP)
+        or list(compiled) != order
+        or receipt.get("case_order") != order
+        or [entry["stage"] for entry in compiled.values()]
+        != ["D" if "-probe-" in key else "B" if "-dev-" in key else "C" for key in order]
         or [sum(e["stage"] == s for e in compiled.values()) for s in ("B", "C", "D")] != [2, 4, 4]
         or any(
             not enabled(e["input"]["settings"])
@@ -82,7 +113,9 @@ def guard_order(conn: Any, bound: dict[str, Any], case_id: str) -> None:
     from src.workspace.d5_campaign_v19_policy import require_development_contracts
     from src.workspace.d5_case_isolation import require_classified_outcomes
 
-    order = list(CASE_MAP)
+    receipt = bound["authorization_record"]
+    extension_id = receipt.get("campaign_extension", {}).get("core", {}).get("extension_id")
+    order, _ = selected_policy(extension_id)
     if (
         bound["authorization_record"].get("campaign_revision") != REVISION
         or bound["authorization_record"].get("case_order") != order
@@ -94,5 +127,5 @@ def guard_order(conn: Any, bound: dict[str, Any], case_id: str) -> None:
     if any(key not in done for key in order[: order.index(case_id)]):
         raise AdmissionError("campaign_previous_case_not_terminal")
     require_classified_outcomes(conn, bound["id"], bound["cases"])
-    if bound["cases"][case_id]["stage"] != "B":
+    if requires_development(receipt, bound["cases"][case_id]["stage"]):
         require_development_contracts(conn, bound)

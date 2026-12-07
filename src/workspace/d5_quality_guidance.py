@@ -6,6 +6,30 @@ Examples are invented instructional fixtures, not provider observations or label
 GUIDANCE_VERSION = "d5-quality-guidance-v20.1"
 TARGETED_GUIDANCE_VERSION = "d5-quality-guidance-v20.2"
 GUIDANCE_VERSIONS = (GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION)
+CHECKER_GUIDANCE_VERSION = "d5-checker-coverage-routing-v20.3"
+
+CHECKER_COVERAGE = (
+    "For every comparison part, decide whether the selected passages support the requested "
+    "comparison, a narrower comparative finding, or neither. A contrast in what the excerpts "
+    "report can be meaningful without common benchmarks. It does not establish a difference "
+    "in performance. When the answer abstains, distinguish unavailable evidence from an omitted "
+    "supported narrower contrast. Record that distinction in coverage_checks[part_id].decision "
+    "and explain the specific limitation or missed contrast in its reason and critiques. Use "
+    "uncertain for the part when its coverage cannot be decided. This includes uncertainty about "
+    "whether a narrower contrast would actually answer the request; do not route it to prose."
+)
+
+CHECKER_PROSE = (
+    "Review actual factual premises and assertions in model-authored prose outside the scored "
+    "claims. A neutral question can use cited claim links for context without asserting a premise. "
+    "A factual premise must refer to a cited, scored claim and add no new assertion. Use "
+    "prose_findings for unsupported factual assertions and prose_uncertainties when an actual "
+    "premise or assertion cannot be judged. A server-rendered comparison abstention such as "
+    "'I cannot establish the requested comparison from the selected evidence' is an answer "
+    "disposition. Whether that disposition leaves a supported narrower contrast unanswered "
+    "belongs to the relevant part's coverage judgment. Do not invent certainty about either "
+    "coverage or factual prose. Genuine uncertainty in either judgment blocks progression."
+)
 
 _COMMON = """Write one independently testable finding per claim. Split independently true or false benchmark numbers and comparator outcomes. Repeat each finding's study scope, comparator, metric and conditions, or explicitly say which are not reported; do not infer missing definitions. Keep a coherent causal or procedural relationship together when it expresses one finding; do not fragment steps merely to satisfy a checker. Cite evidence for the whole claim and check every reference against the current response. Preserve qualifications and requested-part priority. Explain available abstract-level content usefully and identify specific missing methods without inventing them.
 

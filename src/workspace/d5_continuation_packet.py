@@ -20,6 +20,7 @@ from src.workspace.d5_continuation_policy import (
     PROGRESSION,
     REVISION,
     ROUTES,
+    selected_policy,
 )
 
 BASE = "00cc2c78e66fcc58c16a5afcf24db3c5177b6a8940ef2638c07a841edeacf48d"
@@ -69,28 +70,46 @@ def plan_digest(p: dict[str, Any]) -> str:
 
 
 def _guidance_revision(extension_id: str) -> str:
-    from src.workspace.d5_continuation_authority import EVALUATION_EXTENSION_ID
+    from src.workspace.d5_continuation_authority import (
+        CHECKER_ROUTING_EXTENSION_ID,
+        EVALUATION_EXTENSION_ID,
+    )
     from src.workspace.d5_quality_guidance import GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION
 
-    return TARGETED_GUIDANCE_VERSION if extension_id == EVALUATION_EXTENSION_ID else GUIDANCE_VERSION
+    return (
+        TARGETED_GUIDANCE_VERSION
+        if extension_id in {EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID}
+        else GUIDANCE_VERSION
+    )
 
 
-def _upgrade(case: dict[str, Any], *, probe: bool, guidance_revision: str) -> dict[str, Any]:
+def _upgrade(case: dict[str, Any], *, probe: bool, extension_id: str) -> dict[str, Any]:
     from src.workspace.assistance import capacity, producer_binding
     from src.workspace.d5_adapter import initial_context
     from src.workspace.d5_operations import wire
+
     value: dict[str, Any] = deepcopy(case["sealed"])
     value["producer"]["code"] = producer_binding()
     if not probe:
-        value["quality_guidance_revision"] = guidance_revision
+        from src.workspace.d5_continuation_authority import CHECKER_ROUTING_EXTENSION_ID
+        from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION
+
+        value["quality_guidance_revision"] = _guidance_revision(extension_id)
+        if extension_id == CHECKER_ROUTING_EXTENSION_ID:
+            value["checker_guidance_revision"] = CHECKER_GUIDANCE_VERSION
         value["candidate_initial_wire"] = wire(initial_context(value), ROUTES)
         value["capacity"] = capacity(value)
     return value
 
 
-def metadata() -> dict[str, Any]:
+def metadata(extension_id: str = "") -> dict[str, Any]:
     """Fixed interpretation and immutable v19 ancestry, never caller bookkeeping."""
+    from src.workspace.d5_continuation_authority import CHECKER_ROUTING_EXTENSION_ID
+    from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION
+
+    checker_routing = extension_id == CHECKER_ROUTING_EXTENSION_ID
     return {
+        **({"checker_guidance_revision": CHECKER_GUIDANCE_VERSION} if checker_routing else {}),
         "programme": {
             "extension_id": "research-evaluation-20261105-v1-comparison-v19",
             "authorization_digest": "ae43a8ca9e83991aabe21943d73a67a3d6ab7101382b3389f8d2696feb88f802",
@@ -99,9 +118,18 @@ def metadata() -> dict[str, Any]:
             "row_digest": "f521d303ec1237c675a6258dcde0eb806963b95b3e49ee053d07a31b5ad0ebff",
         },
         "development_reuse": {
-            "old_packet": BASE,
+            "old_packet": (
+                "8da44481028b77abe528118ae2e29980d70af2e341871c580be898279d7804ff"
+                if checker_routing
+                else BASE
+            ),
             "old_checks_reused": False,
-            "reason": "Draft and repair guidance, request contexts and producer hashes change in both modes; old input-bound verdicts remain historical. Two fresh development contracts are required.",
+            "reason": (
+                "Both modes use a new checker and recheck request rubric. "
+                "Neither historical verdict is bound to that request. Two fresh development contracts are required."
+                if checker_routing
+                else "Draft and repair guidance, request contexts and producer hashes change in both modes; old input-bound verdicts remain historical. Two fresh development contracts are required."
+            ),
         },
         "continuation_lineage": {
             "preserved_original_evaluation_denominator": 8,
@@ -111,7 +139,7 @@ def metadata() -> dict[str, Any]:
             "new_evaluation_denominator": 4,
             "fresh_heldout": False,
         },
-        "stop_policy": PROGRESSION["global_stop"],
+        "stop_policy": selected_policy(extension_id)[1]["global_stop"],
     }
 
 
@@ -122,6 +150,7 @@ def freeze(
     new_window: bool = False,
     authentication_successor: bool = False,
     evaluation_successor: bool = False,
+    checker_routing_successor: bool = False,
 ) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
@@ -146,9 +175,11 @@ def freeze(
         new_window=new_window,
         authentication_successor=authentication_successor,
         evaluation_successor=evaluation_successor,
+        checker_routing_successor=checker_routing_successor,
     )
     snapshot_digest, _, _ = baseline_bindings(extension)
     guidance_revision = _guidance_revision(extension)
+    schedule, progression = selected_policy(extension)
     if _digest(snapshot) != snapshot_digest:
         raise AdmissionError("continuation_exact_snapshot_required")
     old = predecessor()
@@ -163,7 +194,7 @@ def freeze(
         case.update(
             id=key, reference_case_id=prior, protocol_cohort=REVISION, predecessor_packet=BASE
         )
-        case["sealed"] = _upgrade(case, probe=probe, guidance_revision=guidance_revision)
+        case["sealed"] = _upgrade(case, probe=probe, extension_id=extension)
         if not probe:
             case["wire_digest"] = _digest(case["sealed"]["candidate_initial_wire"])
             cases.append(case)
@@ -187,9 +218,9 @@ def freeze(
         "limits": deepcopy(LIMITS),
         "cases": cases,
         "probes": probes,
-        "schedule": list(CASE_MAP),
+        "schedule": schedule,
         "measurement_cases": [],
-        "progression": deepcopy(PROGRESSION),
+        "progression": deepcopy(progression),
         "continuation_producer": producer_bindings(),
         "quality_guidance_revision": guidance_revision,
         "code": code_bindings(),
@@ -217,7 +248,7 @@ def freeze(
         },
         "stop_policy": PROGRESSION["global_stop"],
     }
-    value.update(metadata())
+    value.update(metadata(extension))
     value.pop("packet_digest", None)
     value.pop("campaign_extension", None)
     with store.pool.connection() as conn:
@@ -229,6 +260,7 @@ def freeze(
             new_window=new_window,
             authentication_successor=authentication_successor,
             evaluation_successor=evaluation_successor,
+            checker_routing_successor=checker_routing_successor,
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -246,7 +278,9 @@ def verify_packet(p: dict[str, Any]) -> None:
     old = predecessor()
     extension_id = p.get("campaign_extension", {}).get("core", {}).get("extension_id")
     guidance_revision = _guidance_revision(extension_id)
-    if any(p.get(k) != v for k, v in metadata().items()):
+    schedule, progression = selected_policy(extension_id)
+    expected_metadata = metadata(extension_id)
+    if any(p.get(k) != v for k, v in expected_metadata.items()):
         raise AdmissionError("continuation_interpretation_or_ancestry_drift")
     if (
         p.get("revision") != REVISION
@@ -254,11 +288,11 @@ def verify_packet(p: dict[str, Any]) -> None:
         or p.get("predecessor_packet") != BASE
         or p.get("packet_digest") != _digest({k: v for k, v in p.items() if k != "packet_digest"})
         or p.get("limits") != LIMITS
-        or p.get("schedule") != list(CASE_MAP)
+        or p.get("schedule") != schedule
         or p.get("operation_routes") != ROUTES
         or p.get("operation_deadlines") != DEADLINES
         or p.get("measurement_cases") != []
-        or p.get("progression") != PROGRESSION
+        or p.get("progression") != progression
         or p.get("code") != code_bindings()
         or p.get("adapter") != qualification_producer()
         or p.get("continuation_producer") != producer_bindings()
@@ -295,7 +329,9 @@ def verify_packet(p: dict[str, Any]) -> None:
         "development_reuse",
         "continuation_lineage",
     }
-    if set(p) != set(old) | revised or any(p[k] != old[k] for k in old if k not in revised):
+    if set(p) != set(old) | revised | set(expected_metadata) or any(
+        p[k] != old[k] for k in old if k not in revised
+    ):
         raise AdmissionError("continuation_frozen_sources_ranking_references_changed")
     import re
 
@@ -344,7 +380,7 @@ def verify_packet(p: dict[str, Any]) -> None:
             ):
                 raise AdmissionError("continuation_question_or_selection_drift")
         sealed = current["sealed"]
-        expected = _upgrade(prior, probe=probe, guidance_revision=guidance_revision)
+        expected = _upgrade(prior, probe=probe, extension_id=extension_id)
         if sealed != expected:
             raise AdmissionError("continuation_sealed_request_or_source_drift")
         if probe:
@@ -447,7 +483,7 @@ def compile_packet(p: dict[str, Any]) -> dict[str, Any]:
             "stage": "D" if probe else "B" if index < 2 else "C",
             "input": raw,
         }
-    return compiled
+    return {case_id: compiled[case_id] for case_id in p["schedule"]}
 
 
 def archived_template(p: dict[str, Any]) -> dict[str, Any]:

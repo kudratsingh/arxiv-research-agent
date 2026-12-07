@@ -11,7 +11,14 @@ from typing import Any
 
 from src.workspace.admission import _digest
 from src.workspace.d5_benchmark import read, write
-from src.workspace.d5_quality_guidance import GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION, guidance
+from src.workspace.d5_quality_guidance import (
+    CHECKER_COVERAGE,
+    CHECKER_GUIDANCE_VERSION,
+    CHECKER_PROSE,
+    GUIDANCE_VERSION,
+    TARGETED_GUIDANCE_VERSION,
+    guidance,
+)
 
 
 def _pairs(result: dict[str, Any], case: str) -> list[dict[str, Any]]:
@@ -46,9 +53,7 @@ def _display(body: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
-def _compare(
-    old: dict[str, Any], new: dict[str, Any], mode: str, operation: str
-) -> None:
+def _compare(old: dict[str, Any], new: dict[str, Any], mode: str, operation: str) -> None:
     old_view, new_view = _display(old), _display(new)
     for body, revision in (
         (old_view, GUIDANCE_VERSION),
@@ -66,6 +71,17 @@ def _compare(
     assert old_view == new_view, f"unrelated request changes during {operation}"
 
 
+def _compare_checker_routing(old: dict[str, Any], new: dict[str, Any]) -> None:
+    before, after = _display(old), _display(new)
+    old_context, new_context = (body["messages"][0]["content"] for body in (before, after))
+    assert new_context.pop("checker_guidance_revision") == CHECKER_GUIDANCE_VERSION
+    for key, appendix in (("coverage", CHECKER_COVERAGE), ("prose", CHECKER_PROSE)):
+        assert new_context["quality_rubric"].pop(key) == (
+            old_context["quality_rubric"].pop(key) + " " + appendix
+        )
+    assert before == after, "unexpected change outside checker rubric"
+
+
 def _lines(wire: dict[str, Any]) -> list[str]:
     return json.dumps(_display(wire), ensure_ascii=False, sort_keys=True, indent=2).splitlines(
         keepends=True
@@ -77,13 +93,18 @@ def main() -> None:
     parser.add_argument("--before", required=True, type=Path)
     parser.add_argument("--after", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--checker-routing", action="store_true")
     args = parser.parse_args()
     before = read(args.before / "MOCK-RESULTS.json.gz")
     after = read(args.after / "MOCK-RESULTS.json.gz")
     old_packet = read(args.before / "PACKET.json.gz")
     new_packet = read(args.after / "PACKET.json.gz")
     sources = {c["id"]: c for c in (*new_packet["cases"], *new_packet["probes"])}
-    assert old_packet["schedule"] == new_packet["schedule"]
+    old_order = old_packet["schedule"]
+    if args.checker_routing:
+        assert new_packet["schedule"] == old_order[6:] + old_order[:6]
+    else:
+        assert old_order == new_packet["schedule"]
     old_index = read(args.before / "BINDINGS.json")["ordered_requests"]
     new_index = read(args.after / "BINDINGS.json")["ordered_requests"]
     captured_before, captured_after, bindings, diff = {}, {}, {}, []
@@ -96,7 +117,15 @@ def main() -> None:
         ):
             phase = current["phase"]
             assert prior["phase"] == phase
-            if phase == "probe":
+            if args.checker_routing:
+                if phase in {"check", "recheck"}:
+                    _compare_checker_routing(prior["message"], current["message"])
+                    _compare_checker_routing(prior["paired_count"], current["paired_count"])
+                    assert prior["message_digest"] != current["message_digest"]
+                    assert prior["paired_count_digest"] != current["paired_count_digest"]
+                else:
+                    assert prior == current
+            elif phase == "probe":
                 assert prior == current
             else:
                 mode = sources[case]["sealed"]["assistance"]["mode"]
@@ -122,8 +151,10 @@ def main() -> None:
             for key in ("message", "paired_count"):
                 diff.extend(
                     difflib.unified_diff(
-                        _lines(prior[key]), _lines(current[key]),
-                        f"before/{case}/{phase}/{key}", f"after/{case}/{phase}/{key}",
+                        _lines(prior[key]),
+                        _lines(current[key]),
+                        f"before/{case}/{phase}/{key}",
+                        f"after/{case}/{phase}/{key}",
                     )
                 )
         bindings[case] = rows
@@ -148,6 +179,10 @@ def main() -> None:
     )
     (args.out / "TRANSMITTED-REQUEST-DIFF.patch").write_text("".join(diff))
     print("PASS: exact SDK request bodies and 28 paired-count bindings; 4 probes byte-equivalent")
+    if args.checker_routing:
+        print(
+            "PASS: 12 check/recheck pairs changed only in the sealed checker rubric; 12 draft/repair pairs unchanged"
+        )
 
 
 if __name__ == "__main__":

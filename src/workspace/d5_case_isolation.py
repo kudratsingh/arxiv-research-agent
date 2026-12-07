@@ -68,7 +68,9 @@ def require_progression(
         or row[2]["cases"].get(case_id, {}).get("stage") != entry["stage"]
     ):
         raise AdmissionError("campaign_v20_progression_authorization_binding_drift")
-    if entry["stage"] != "B":
+    from src.workspace.d5_continuation_policy import requires_development
+
+    if requires_development(row[2]["authorization_record"], entry["stage"]):
         require_development_contracts(conn, {**row[2], "id": scope_id})
     require_classified_outcomes(conn, scope_id, row[2]["cases"])
 
