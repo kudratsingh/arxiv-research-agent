@@ -182,3 +182,25 @@ def test_archived_orphan_repair_stays_rejected_and_c7_can_be_explicitly_partial(
     assert "c7" in draft.comparison_claims
     assert len({ref.work_id for ref in claims[6].evidence}) == 2
     assert raw_path.read_bytes() == raw
+
+
+@pytest.mark.unit
+def test_placement_scope_requires_exact_six_case_limits():
+    from src.workspace.d5_continuation_policy import (
+        PLACEMENT_EXTENSION_ID,
+        PLACEMENT_LIMITS,
+        PROFILE,
+        REVISION,
+        selected_stages,
+    )
+    from src.workspace.d5_scope import limits_for, valid_limits
+
+    settings = {"d5_scope_profile": PROFILE, "d5_campaign_revision": REVISION}
+    assert limits_for(settings)["jobs"] == 10
+    assert (
+        limits_for({**settings, "d5_continuation_variant": PLACEMENT_EXTENSION_ID})
+        == PLACEMENT_LIMITS
+    )
+    assert valid_limits(PLACEMENT_LIMITS)
+    assert not valid_limits({**PLACEMENT_LIMITS, "jobs": 7})
+    assert selected_stages(PLACEMENT_EXTENSION_ID) == ["B", "C"]
