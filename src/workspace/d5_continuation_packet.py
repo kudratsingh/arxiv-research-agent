@@ -14,13 +14,16 @@ from src.workspace.admission import AdmissionError, _digest
 from src.workspace.d5_continuation_policy import (
     CASE_MAP,
     DEADLINES,
-    LIMITS,
     PERIOD_LIMITS,
+    PLACEMENT_EXTENSION_ID,
+    PLACEMENT_PROBE_EVIDENCE_DIGEST,
     PROFILE,
     PROGRESSION,
     REVISION,
     ROUTES,
+    selected_limits,
     selected_policy,
+    selected_stages,
 )
 
 BASE = "00cc2c78e66fcc58c16a5afcf24db3c5177b6a8940ef2638c07a841edeacf48d"
@@ -38,6 +41,7 @@ def producer_bindings() -> dict[str, str]:
         "d5_behavior_scoring.py",
         "d5_quality_guidance.py",
         "d5_qualification_secret.py",
+        "d5_repair_placement.py",
     )
     return {
         n: "sha256:" + hashlib.sha256((ROOT / "src/workspace" / n).read_bytes()).hexdigest()
@@ -78,7 +82,8 @@ def _guidance_revision(extension_id: str) -> str:
 
     return (
         TARGETED_GUIDANCE_VERSION
-        if extension_id in {EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID}
+        if extension_id
+        in {EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID}
         else GUIDANCE_VERSION
     )
 
@@ -95,8 +100,16 @@ def _upgrade(case: dict[str, Any], *, probe: bool, extension_id: str) -> dict[st
         from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION
 
         value["quality_guidance_revision"] = _guidance_revision(extension_id)
-        if extension_id == CHECKER_ROUTING_EXTENSION_ID:
+        if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID}:
             value["checker_guidance_revision"] = CHECKER_GUIDANCE_VERSION
+        if (
+            extension_id == PLACEMENT_EXTENSION_ID
+            and value["response_purpose"] == "research_comparison"
+            and "answer" in value["task_policy"]["allowed_dispositions"]
+        ):
+            from src.workspace.d5_repair_placement import REVISION as REPAIR_PLACEMENT
+
+            value["repair_placement_revision"] = REPAIR_PLACEMENT
         value["candidate_initial_wire"] = wire(initial_context(value), ROUTES)
         value["capacity"] = capacity(value)
     return value
@@ -104,12 +117,31 @@ def _upgrade(case: dict[str, Any], *, probe: bool, extension_id: str) -> dict[st
 
 def metadata(extension_id: str = "") -> dict[str, Any]:
     """Fixed interpretation and immutable v19 ancestry, never caller bookkeeping."""
-    from src.workspace.d5_continuation_authority import CHECKER_ROUTING_EXTENSION_ID
+    from src.workspace.d5_continuation_authority import (
+        CHECKER_ROUTING_EXTENSION_ID,
+        STOPPED_CHECKER_FIRST,
+        STOPPED_CHECKER_FIRST_PACKET,
+    )
     from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION
+    from src.workspace.d5_repair_placement import REVISION as PLACEMENT_REVISION
 
-    checker_routing = extension_id == CHECKER_ROUTING_EXTENSION_ID
+    placement = extension_id == PLACEMENT_EXTENSION_ID
+    checker_routing = extension_id == CHECKER_ROUTING_EXTENSION_ID or placement
     return {
         **({"checker_guidance_revision": CHECKER_GUIDANCE_VERSION} if checker_routing else {}),
+        **(
+            {
+                "repair_placement_revision": PLACEMENT_REVISION,
+                "historical_probe_provenance": {
+                    "scope_id": STOPPED_CHECKER_FIRST["scope_id"],
+                    "packet_digest": STOPPED_CHECKER_FIRST_PACKET,
+                    "artifact_digest": PLACEMENT_PROBE_EVIDENCE_DIGEST,
+                    "machine_only": True,
+                },
+            }
+            if placement
+            else {}
+        ),
         "programme": {
             "extension_id": "research-evaluation-20261105-v1-comparison-v19",
             "authorization_digest": "ae43a8ca9e83991aabe21943d73a67a3d6ab7101382b3389f8d2696feb88f802",
@@ -119,13 +151,18 @@ def metadata(extension_id: str = "") -> dict[str, Any]:
         },
         "development_reuse": {
             "old_packet": (
-                "8da44481028b77abe528118ae2e29980d70af2e341871c580be898279d7804ff"
+                STOPPED_CHECKER_FIRST_PACKET
+                if placement
+                else "8da44481028b77abe528118ae2e29980d70af2e341871c580be898279d7804ff"
                 if checker_routing
                 else BASE
             ),
             "old_checks_reused": False,
             "reason": (
-                "Both modes use a new checker and recheck request rubric. "
+                "The existing progression gate requires two current-scope development contracts. "
+                "Compare has a new repair encoding. Historical Learn cannot be credited as a new scope's contract."
+                if placement
+                else "Both modes use a new checker and recheck request rubric. "
                 "Neither historical verdict is bound to that request. Two fresh development contracts are required."
                 if checker_routing
                 else "Draft and repair guidance, request contexts and producer hashes change in both modes; old input-bound verdicts remain historical. Two fresh development contracts are required."
@@ -151,6 +188,7 @@ def freeze(
     authentication_successor: bool = False,
     evaluation_successor: bool = False,
     checker_routing_successor: bool = False,
+    historical_probe_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
@@ -176,6 +214,7 @@ def freeze(
         authentication_successor=authentication_successor,
         evaluation_successor=evaluation_successor,
         checker_routing_successor=checker_routing_successor,
+        placement_successor=historical_probe_evidence is not None,
     )
     snapshot_digest, _, _ = baseline_bindings(extension)
     guidance_revision = _guidance_revision(extension)
@@ -189,6 +228,8 @@ def freeze(
     cases = []
     probes = []
     for key, prior in CASE_MAP.items():
+        if key not in schedule:
+            continue
         probe = "probe-" in key
         case = deepcopy(originals[prior])
         case.update(
@@ -215,7 +256,7 @@ def freeze(
         "programme": public_programme_authority(parent),
         "history": snapshot["history"],
         "snapshot_digest": snapshot_digest,
-        "limits": deepcopy(LIMITS),
+        "limits": deepcopy(selected_limits(extension)),
         "cases": cases,
         "probes": probes,
         "schedule": schedule,
@@ -249,6 +290,8 @@ def freeze(
         "stop_policy": PROGRESSION["global_stop"],
     }
     value.update(metadata(extension))
+    if historical_probe_evidence is not None:
+        value["historical_probe_evidence"] = deepcopy(historical_probe_evidence)
     value.pop("packet_digest", None)
     value.pop("campaign_extension", None)
     with store.pool.connection() as conn:
@@ -261,6 +304,7 @@ def freeze(
             authentication_successor=authentication_successor,
             evaluation_successor=evaluation_successor,
             checker_routing_successor=checker_routing_successor,
+            placement_successor=historical_probe_evidence is not None,
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -287,7 +331,7 @@ def verify_packet(p: dict[str, Any]) -> None:
         or p.get("approved") is not False
         or p.get("predecessor_packet") != BASE
         or p.get("packet_digest") != _digest({k: v for k, v in p.items() if k != "packet_digest"})
-        or p.get("limits") != LIMITS
+        or p.get("limits") != selected_limits(extension_id)
         or p.get("schedule") != schedule
         or p.get("operation_routes") != ROUTES
         or p.get("operation_deadlines") != DEADLINES
@@ -299,7 +343,7 @@ def verify_packet(p: dict[str, Any]) -> None:
         or p.get("quality_guidance_revision") != guidance_revision
         or p.get("human_qualification") is not False
         or len(p.get("cases", [])) != 6
-        or len(p.get("probes", [])) != 4
+        or len(p.get("probes", [])) != len(schedule) - 6
     ):
         raise AdmissionError("continuation_frozen_protocol_drift")
     # Every inherited metadata field stays fixed, not merely the obvious text
@@ -329,6 +373,10 @@ def verify_packet(p: dict[str, Any]) -> None:
         "development_reuse",
         "continuation_lineage",
     }
+    if extension_id == PLACEMENT_EXTENSION_ID:
+        revised.add("historical_probe_evidence")
+        if _digest(p.get("historical_probe_evidence")) != PLACEMENT_PROBE_EVIDENCE_DIGEST:
+            raise AdmissionError("continuation_original_probe_evidence_drift")
     if set(p) != set(old) | revised | set(expected_metadata) or any(
         p[k] != old[k] for k in old if k not in revised
     ):
@@ -357,7 +405,8 @@ def verify_packet(p: dict[str, Any]) -> None:
     if p.get("scoring") != expected_scoring:
         raise AdmissionError("continuation_frozen_substantive_threshold_drift")
     original = {c["id"]: c for c in (*old["cases"], *old["probes"])}
-    for current, (key, prior_id) in zip((*p["cases"], *p["probes"]), CASE_MAP.items(), strict=True):
+    selected = [(k, v) for k, v in CASE_MAP.items() if k in schedule]
+    for current, (key, prior_id) in zip((*p["cases"], *p["probes"]), selected, strict=True):
         prior = original[prior_id]
         probe = key.endswith(tuple("probe-" + str(i) for i in range(1, 5)))
         if (
@@ -425,7 +474,7 @@ def verify_packet(p: dict[str, Any]) -> None:
         "snapshot_digest": snapshot_digest,
         **authority.capacity_fields(core.get("extension_id")),
         "period_limits": PERIOD_LIMITS,
-        "campaign_limits": LIMITS,
+        "campaign_limits": selected_limits(extension_id),
         "plan_digest": plan_digest(p),
         "budget_change": False,
     }
@@ -478,6 +527,13 @@ def compile_packet(p: dict[str, Any]) -> dict[str, Any]:
             d5_campaign_revision=REVISION,
             continuation_producer=p["continuation_producer"],
         )
+        if "comparison_producer" in raw["settings"]:
+            raw["settings"]["comparison_producer"] = {
+                name: p["code"][f"src/workspace/{name}"]
+                for name in raw["settings"]["comparison_producer"]
+            }
+        if p["campaign_extension"]["core"]["extension_id"] == PLACEMENT_EXTENSION_ID:
+            raw["settings"]["d5_continuation_variant"] = PLACEMENT_EXTENSION_ID
         compiled[c["id"]] = {
             "owner": actor,
             "stage": "D" if probe else "B" if index < 2 else "C",
@@ -520,7 +576,7 @@ def _template(p: dict[str, Any]) -> dict[str, Any]:
         "scope_id": "d5-" + p["packet_digest"][:24],
         "limits": p["limits"],
         "members": sorted({e["owner"] for e in compiled.values()}),
-        "stages": ["B", "C", "D"],
+        "stages": selected_stages(core["extension_id"]),
         "case_order": list(compiled),
         "case_bindings_digest": _digest(case_bindings(compiled)),
         "code_bindings": p["code"],

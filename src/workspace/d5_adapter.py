@@ -136,6 +136,7 @@ def qualification_producer() -> dict[str, Any]:
         "workspace/d5_campaign.py",
         "workspace/d5_campaign_report.py",
         "workspace/d5_report_binding.py",
+        "workspace/d5_repair_placement.py",
         "workspace/d5_answerability.py",
         "workspace/assistance_compact_draft.py",
         "workspace/assistance_compact_checks.py",
@@ -344,6 +345,8 @@ def prepare_input(
         compact["quality_guidance_revision"] = sealed["quality_guidance_revision"]
     if "checker_guidance_revision" in sealed:
         compact["checker_guidance_revision"] = sealed["checker_guidance_revision"]
+    if "repair_placement_revision" in sealed:
+        compact["repair_placement_revision"] = sealed["repair_placement_revision"]
     compact["candidate_initial_wire_digest"] = _digest(sealed["candidate_initial_wire"])
     compact["full_preview_digest"] = _digest(sealed)
     probe_context = None
@@ -834,7 +837,7 @@ class D5Adapter(QualificationAdapter):
                 operation == "workflow" and sealed.get("quality_guidance_revision") not in GUIDANCE_VERSIONS
             ):
                 raise AdmissionError("continuation_producer_or_guidance_drift")
-        elif {"quality_guidance_revision", "checker_guidance_revision"} & sealed.keys():
+        elif {"quality_guidance_revision", "checker_guidance_revision", "repair_placement_revision"} & sealed.keys():
             raise AdmissionError("continuation_guidance_requires_new_scope")
         from src.workspace.assistance_consistency_contract import enabled as consistency_enabled
 
@@ -1188,6 +1191,12 @@ class D5Adapter(QualificationAdapter):
             value["procedural_draft"] = {
                 k: workflow_view[k] for k in ("gaps", "questions", "proposal", "abstention")
             }
+            if "repair_placement_revision" in sealed:
+                from src.workspace.d5_repair_placement import REVISION, configure
+
+                if sealed["repair_placement_revision"] != REVISION:
+                    raise AdmissionError("repair_placement_stage_or_revision_drift")
+                configure(value, sealed)
         body = self._wire(value)
         if phase == "draft" and _digest(body) != sealed["candidate_initial_wire_digest"]:
             raise AdmissionError("d5_initial_wire_drift")
@@ -1254,7 +1263,13 @@ class D5Adapter(QualificationAdapter):
 
                 return normalize_checks(parsed)
             return parsed
-        return super()._response_output(response, body)
+        output = super()._response_output(response, body)
+        sealed = self.inputs.settings["d5_request"]
+        if "repair_placement_revision" in sealed:
+            from src.workspace.d5_report_binding import workflow_output
+
+            return workflow_output(output, response, body)
+        return output
 
     def _billing_input(self, wire: dict[str, Any]) -> dict[str, Any]:
         routes = self.inputs.settings.get("operation_routes")

@@ -16,6 +16,7 @@ from src.workspace.d5_continuation_authority import (
     AUTHENTICATION_EXTENSION_ID,
     CHECKER_ROUTING_EXTENSION_ID,
     EVALUATION_EXTENSION_ID,
+    PLACEMENT_EXTENSION_ID,
     active,
 )
 from src.workspace.d5_continuation_packet import verify_packet
@@ -58,7 +59,7 @@ def verify_first_dispatch(pool: ConnectionPool, packet: dict, scope: str) -> Non
             receipt["scope_id"] != scope
             or receipt["transport_mode"] != "provider"
             or receipt["authorization_kind"] != "owner"
-            or core["extension_id"] not in {AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID}
+            or core["extension_id"] not in {AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID}
             or row != ("active",)
             or conn.execute(
                 "SELECT 1 FROM workspace_generation_jobs WHERE owner=ANY(%s)",
@@ -75,6 +76,7 @@ def run(packet_path: Path, out: Path) -> int:
         AUTHENTICATION_EXTENSION_ID,
         CHECKER_ROUTING_EXTENSION_ID,
         EVALUATION_EXTENSION_ID,
+        PLACEMENT_EXTENSION_ID,
     }:
         raise AdmissionError("d5_authentication_successor_packet_required")
     if out.exists() or any(

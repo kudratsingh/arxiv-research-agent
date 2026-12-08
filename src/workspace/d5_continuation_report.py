@@ -341,6 +341,10 @@ def results(
         )
     bindings = _bound_probes(packet, base["raw_results"], materials, source_error=source_error)
     verdicts = {k: v for b in bindings.values() for k, v in b["verdicts"].items()}
+    carried = packet.get("historical_probe_evidence")
+    provenance = packet.get("historical_probe_provenance")
+    if carried is not None and source_error is None:
+        verdicts = {k: v for b in carried["bindings"].values() for k, v in b["verdicts"].items()}
     score = score_campaign(
         packet["cases"],
         base["raw_results"],
@@ -352,6 +356,9 @@ def results(
         frozen_materials=packet["materials"],
         source_records_intact=source_error is None,
     )
+    if carried is not None:
+        score["probe_scores"]["origin"] = provenance
+        score["denominators"]["probes_run_in_scope"] = 0
     accounting = {
         **base["accounting"],
         "authoritative_liabilities": financial,
@@ -380,6 +387,13 @@ def results(
             if c["cohort"] == "development"
         ],
         "probe_bindings": bindings,
+        **(
+            {
+                "historical_probe_evidence": {"provenance": provenance, **carried},
+            }
+            if carried is not None
+            else {}
+        ),
         "case_census": case_census(
             packet["schedule"], compiled, base["raw_results"], base["outcomes"]
         ),

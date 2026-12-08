@@ -246,6 +246,17 @@ class ComparisonCampaignTransport:
                     ]
         else:
             payload = draft_payload(context)
+            if "repair_placement_revision" in context:
+                response_body = payload["response"]
+                if response_body["disposition"] != "full_abstention":
+                    for claim in response_body["claims"]:
+                        claim["placements"] = []
+                    for part, coverage in response_body["coverage"].items():
+                        for role in ("answer", "context"):
+                            for key in coverage.pop(f"{role}_claim_ids"):
+                                response_body["claims"][int(key[1:]) - 1]["placements"].append(
+                                    {"part_id": part, "role": role}
+                                )
         schema = body["output_config"]["format"]["schema"]
         errors = [e.message for e in Draft202012Validator(schema).iter_errors(payload)]
         self.schema_validations.append(

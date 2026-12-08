@@ -25,6 +25,7 @@ from src.workspace.d5_continuation_policy import CASE_MAP
 from src.workspace.d5_continuation_report import markdown
 from src.workspace.d5_fixture import install
 from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION
+from src.workspace.d5_repair_placement import REVISION as PLACEMENT_REVISION
 from tests.d5_campaign_gate import storage
 
 
@@ -67,6 +68,7 @@ def main() -> None:
     variants.add_argument("--authentication-successor", action="store_true")
     variants.add_argument("--evaluation-successor", action="store_true")
     variants.add_argument("--checker-routing-successor", action="store_true")
+    variants.add_argument("--historical-probes", type=Path)
     parser.add_argument("--compare-packet", type=Path)
     args = parser.parse_args()
     if (
@@ -89,8 +91,12 @@ def main() -> None:
     ):
         parser.error("use a new directory under permanent evidence storage")
     args.out.mkdir(mode=0o700)
+    historical_probes = read(args.historical_probes) if args.historical_probes else None
     successor = (
-        args.authentication_successor or args.evaluation_successor or args.checker_routing_successor
+        args.authentication_successor
+        or args.evaluation_successor
+        or args.checker_routing_successor
+        or historical_probes is not None
     )
     if successor and args.compare_packet is None:
         parser.error("supply the exact stopped predecessor packet as --compare-packet")
@@ -110,6 +116,7 @@ def main() -> None:
             authentication_successor=args.authentication_successor,
             evaluation_successor=args.evaluation_successor,
             checker_routing_successor=args.checker_routing_successor,
+            historical_probe_evidence=historical_probes,
         )
         compiled = compile_packet(packet)
         old_cases = {case["id"]: case for case in (*old["cases"], *old["probes"])}
@@ -117,7 +124,14 @@ def main() -> None:
         for case in (*packet["cases"], *packet["probes"]):
             key = case["id"]
             original = old_cases[key]
-            if args.checker_routing_successor and "wire" not in case:
+            if historical_probes is not None:
+                comparable = deepcopy(case)
+                if "repair_placement_revision" in comparable["sealed"]:
+                    assert (
+                        comparable["sealed"].pop("repair_placement_revision") == PLACEMENT_REVISION
+                    )
+                assert comparable == original, f"unrelated case binding changed for {key}"
+            elif args.checker_routing_successor and "wire" not in case:
                 prior = deepcopy(case)
                 assert prior["sealed"].pop("checker_guidance_revision") == CHECKER_GUIDANCE_VERSION
                 assert prior == original, f"non-checker request binding changed for {key}"
@@ -189,9 +203,16 @@ def main() -> None:
             )
             assert report["stop"] is None, report["stop"]
             assert list(transports) == packet["schedule"]
-            assert set(report["outcomes"]) == set(CASE_MAP)
-            assert report["accounting"]["new_scope"]["messages"] == 28
-            assert report["accounting"]["new_scope"]["counts"] == 28
+            assert set(report["outcomes"]) == set(packet["schedule"])
+            contacts = 24 if historical_probes is not None else 28
+            assert report["accounting"]["new_scope"]["messages"] == contacts
+            assert report["accounting"]["new_scope"]["counts"] == contacts
+            if historical_probes is not None:
+                assert report["probe_bindings"] == {}
+                assert (
+                    report["historical_probe_evidence"]["bindings"] == historical_probes["bindings"]
+                )
+                assert report["denominators"]["probes_run_in_scope"] == 0
             with store.pool.connection() as conn:
                 for key, handler in transports.items():
                     adapter = conn.execute(
@@ -201,7 +222,11 @@ def main() -> None:
                     assert_paired_contacts(
                         adapter, handler, 1 if compiled[key]["stage"] == "D" else 4
                     )
-            if args.evaluation_successor or args.checker_routing_successor:
+            if (
+                args.evaluation_successor
+                or args.checker_routing_successor
+                or historical_probes is not None
+            ):
                 from decimal import Decimal
 
                 from src.workspace.admission import AdmissionError
@@ -211,7 +236,13 @@ def main() -> None:
                 )
                 from src.workspace.qualification_budget import guard
 
-                cap = 67 if args.checker_routing_successor else 65
+                cap = (
+                    69
+                    if historical_probes is not None
+                    else 67
+                    if args.checker_routing_successor
+                    else 65
+                )
                 scope = template(packet)["scope_id"]
                 owner = next(iter(compiled.values()))["owner"]
                 with store.pool.connection() as conn:
@@ -232,7 +263,9 @@ def main() -> None:
                 print(f"PASS: job {cap} admitted under the sealed amendment; job {cap + 1} refused")
             again = asyncio.run(run(store, packet, offline=True, transport_factory=factory))
             assert again["outcomes"] == report["outcomes"]
-            print("PASS: 10 jobs, 28 mock Messages, 28 exact paired mock counts, no redispatch")
+            print(
+                f"PASS: {len(transports)} jobs, {contacts} mock Messages, {contacts} exact paired mock counts, no redispatch"
+            )
         finally:
             with store.pool.connection() as conn:
                 raw = conn.execute(

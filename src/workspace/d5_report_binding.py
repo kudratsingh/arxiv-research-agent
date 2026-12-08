@@ -33,6 +33,19 @@ def json_object(text: str) -> dict[str, Any]:
     return value
 
 
+def workflow_output(
+    parsed: dict[str, Any], response: dict[str, Any], body: dict[str, Any]
+) -> dict[str, Any]:
+    context = json_object(body["messages"][0]["content"])
+    if "repair_placement_revision" not in context:
+        return parsed
+    from src.workspace.d5_repair_placement import decode
+
+    if json_object(response["content"][0]["text"]) != parsed:
+        raise ReportBindingError("response_parse_mismatch")
+    return decode(parsed, context)
+
+
 def message_output(contact: dict[str, Any]) -> dict[str, Any]:
     body, response = contact["body"], contact["response"]
     if body["model"] == "claude-opus-5-5":
@@ -51,7 +64,7 @@ def message_output(contact: dict[str, Any]) -> dict[str, Any]:
 
     if body.get("output_config", {}).get("format", {}).get("schema") == schemas()["wire"]:
         return normalize(parsed)
-    return parsed
+    return workflow_output(parsed, response, body)
 
 
 def current_check(

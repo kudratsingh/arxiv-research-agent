@@ -20,6 +20,10 @@ LIMITS: dict[str, Any] = {
     "headroom_usd": "2.00",
     "concurrency": 1,
 }
+PLACEMENT_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-repair-placement-v1"
+PLACEMENT_LIMITS = {**LIMITS, "jobs": 6, "messages": 24, "counts": 24, "new_usd": "7.20"}
+PLACEMENT_PROBE_EVIDENCE_DIGEST = "71b09f6444b802235c301324337e458cd97ca5deb19f72bcd45f773a347e4d3a"
+
 PROGRAM_LIMITS = {"new_jobs": 64, "messages": 160, "counts": 200, "usd": "22", "concurrency": 1}
 PERIOD_LIMITS = {"day_usd": "22", "month_usd": "22"}
 PROGRAMME_EXPIRY = "2026-11-21T11:03:57+00:00"
@@ -57,12 +61,26 @@ CHECKER_FIRST_PROGRESSION = {
 }
 
 
+def selected_limits(extension_id: str) -> dict[str, Any]:
+    return PLACEMENT_LIMITS if extension_id == PLACEMENT_EXTENSION_ID else LIMITS
+
+
+def selected_stages(extension_id: str) -> list[str]:
+    return ["B", "C"] if extension_id == PLACEMENT_EXTENSION_ID else ["B", "C", "D"]
+
+
 def selected_policy(extension_id: str) -> tuple[list[str], dict[str, Any]]:
     from src.workspace.d5_continuation_authority import CHECKER_ROUTING_EXTENSION_ID
 
     order = list(CASE_MAP)
     if extension_id == CHECKER_ROUTING_EXTENSION_ID:
         return order[6:] + order[:6], CHECKER_FIRST_PROGRESSION
+    if extension_id == PLACEMENT_EXTENSION_ID:
+        return order[:6], {
+            **PROGRESSION,
+            "revision": "comparison-repair-with-historical-probes-v20.4",
+            "probes": "Carry forward the 20 frozen machine-reference verdicts from their original stopped scope. No probes authorized here.",
+        }
     return order, PROGRESSION
 
 
@@ -88,13 +106,12 @@ def registration(
     order, _ = selected_policy(extension_id)
     if (
         receipt.get("campaign_revision") != REVISION
-        or receipt.get("limits") != LIMITS
-        or receipt.get("stages") != ["B", "C", "D"]
+        or receipt.get("limits") != selected_limits(extension_id)
+        or receipt.get("stages") != selected_stages(extension_id)
         or list(compiled) != order
         or receipt.get("case_order") != order
         or [entry["stage"] for entry in compiled.values()]
         != ["D" if "-probe-" in key else "B" if "-dev-" in key else "C" for key in order]
-        or [sum(e["stage"] == s for e in compiled.values()) for s in ("B", "C", "D")] != [2, 4, 4]
         or any(
             not enabled(e["input"]["settings"])
             or e["input"]["settings"].get("operation_routes") != ROUTES

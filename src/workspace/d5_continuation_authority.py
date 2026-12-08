@@ -13,12 +13,14 @@ from psycopg.types.json import Jsonb
 
 from src.workspace.admission import AdmissionError, _digest
 from src.workspace.d5_continuation_policy import (
-    CASE_MAP,
-    LIMITS,
     PERIOD_LIMITS,
+    PLACEMENT_EXTENSION_ID,
     PROGRAM_LIMITS,
     PROGRAMME_EXPIRY,
     REVISION,
+    selected_limits,
+    selected_policy,
+    selected_stages,
 )
 from src.workspace.qualification_budget import census
 
@@ -34,7 +36,19 @@ EXTENSION_IDS = (
     AUTHENTICATION_EXTENSION_ID,
     EVALUATION_EXTENSION_ID,
     CHECKER_ROUTING_EXTENSION_ID,
+    PLACEMENT_EXTENSION_ID,
 )
+PLACEMENT_SNAPSHOT = "dde853df308247f8adc7ec689a308bb6b15ba86d9d45f9a010fab89296fb7d2d"
+PLACEMENT_MEMBERS = "dd1d7e16417785134a120d04111ca0b8336b86f25d2610b174c33909d5eeb358"
+PLACEMENT_HISTORY = "6e48068b89c197834c609ca9edfd320e92bf576a1ab41d6125f2e23fef777d3b"
+STOPPED_CHECKER_FIRST_PACKET = "f2395a6e37898a0635512670ee78f0958c85f21734ff9ffae9a3667a01cf91c7"
+STOPPED_CHECKER_FIRST = {
+    "scope_id": "d5-f2395a6e37898a0635512670",
+    "authorization_digest": "352635cca66e4667fff7ade5b7223c0a7918eb27b292dd6d158851ab04e81189",
+    "authority_row": "2d9375ab9b15bbfcc8c4290f50d3dbf88e50ca4df784d7926e23f851b9534a70",
+    "scope_row": "e158338d7118b031ccda07666ee0bdf3c31fa8f57149bd919294a957154541ea",
+    "case_job_reservation_rows": "20264bcf0ec96b93192e619cc4920a6d8aede0ee5bd0a341ea6094b06db2f51c",
+}
 CHECKER_ROUTING_SNAPSHOT = "174e8c22e5941596d0f9516edd3b1ac49747a95e5c3dfc3cd1d44a69b3ba5d79"
 CHECKER_ROUTING_MEMBERS = "1bc0b8247c95a57370d39240c336e78e1abe1c4072674b583084f50a82a9e728"
 CHECKER_ROUTING_HISTORY = "b0b5a870c94ace2b1c524330668dccf782a8943a9cbe090d69854953e93618f8"
@@ -90,7 +104,11 @@ def window_fields(extension_id: str) -> dict[str, Any]:
             programme_window_seconds_from_approval=WINDOW_SECONDS,
             predecessor_expiry=PROGRAMME_EXPIRY,
         )
-    elif extension_id in {EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID}:
+    elif extension_id in {
+        EVALUATION_EXTENSION_ID,
+        CHECKER_ROUTING_EXTENSION_ID,
+        PLACEMENT_EXTENSION_ID,
+    }:
         return {
             "extension_id": extension_id,
             "programme_expiry": AUTHENTICATION_PROGRAMME_EXPIRY,
@@ -99,7 +117,12 @@ def window_fields(extension_id: str) -> dict[str, Any]:
             "stopped_authentication": dict(STOPPED_AUTHENTICATION),
             **(
                 {"stopped_guided": dict(STOPPED_GUIDED)}
-                if extension_id == CHECKER_ROUTING_EXTENSION_ID
+                if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID}
+                else {}
+            ),
+            **(
+                {"stopped_checker_first": dict(STOPPED_CHECKER_FIRST)}
+                if extension_id == PLACEMENT_EXTENSION_ID
                 else {}
             ),
         }
@@ -120,6 +143,12 @@ def window_fields(extension_id: str) -> dict[str, Any]:
 
 
 def capacity_fields(extension_id: str) -> dict[str, Any]:
+    if extension_id == PLACEMENT_EXTENSION_ID:
+        return {
+            "limits": {**PROGRAM_LIMITS, "new_jobs": 69},
+            "capacity_change": True,
+            "job_cap_amendment": {"predecessor": 67, "successor": 69},
+        }
     if extension_id == CHECKER_ROUTING_EXTENSION_ID:
         return {
             "limits": {**PROGRAM_LIMITS, "new_jobs": 67},
@@ -141,6 +170,7 @@ def extension_for(
     authentication_successor: bool,
     evaluation_successor: bool,
     checker_routing_successor: bool = False,
+    placement_successor: bool = False,
 ) -> str:
     selected = [
         extension
@@ -149,6 +179,7 @@ def extension_for(
             (authentication_successor, AUTHENTICATION_EXTENSION_ID),
             (evaluation_successor, EVALUATION_EXTENSION_ID),
             (checker_routing_successor, CHECKER_ROUTING_EXTENSION_ID),
+            (placement_successor, PLACEMENT_EXTENSION_ID),
         )
         if enabled
     ]
@@ -158,6 +189,8 @@ def extension_for(
 
 
 def baseline_bindings(extension_id: str) -> tuple[str, str, str]:
+    if extension_id == PLACEMENT_EXTENSION_ID:
+        return PLACEMENT_SNAPSHOT, PLACEMENT_MEMBERS, PLACEMENT_HISTORY
     if extension_id == CHECKER_ROUTING_EXTENSION_ID:
         return CHECKER_ROUTING_SNAPSHOT, CHECKER_ROUTING_MEMBERS, CHECKER_ROUTING_HISTORY
     if extension_id == EVALUATION_EXTENSION_ID:
@@ -190,7 +223,7 @@ def validate_authentication_stop(conn: Any) -> None:
 
 
 def validate_development_stop(conn: Any) -> None:
-    _validate_two_job_stop(
+    _validate_stopped_run(
         conn,
         STOPPED_DEVELOPMENT,
         AUTHENTICATION_EXTENSION_ID,
@@ -199,7 +232,7 @@ def validate_development_stop(conn: Any) -> None:
 
 
 def validate_guided_stop(conn: Any) -> None:
-    _validate_two_job_stop(
+    _validate_stopped_run(
         conn,
         STOPPED_GUIDED,
         EVALUATION_EXTENSION_ID,
@@ -207,7 +240,19 @@ def validate_guided_stop(conn: Any) -> None:
     )
 
 
-def _validate_two_job_stop(conn: Any, binding: dict[str, str], parent: str, error: str) -> None:
+def validate_checker_first_stop(conn: Any) -> None:
+    _validate_stopped_run(
+        conn,
+        STOPPED_CHECKER_FIRST,
+        CHECKER_ROUTING_EXTENSION_ID,
+        "continuation_stopped_checker_first_receipt_drift",
+        jobs=6,
+    )
+
+
+def _validate_stopped_run(
+    conn: Any, binding: dict[str, str], parent: str, error: str, *, jobs: int = 2
+) -> None:
     row = conn.execute(
         "SELECT to_jsonb(a),to_jsonb(s) FROM workspace_d5_keyed_continuations a "
         "JOIN workspace_d5_scopes s USING (scope_id) "
@@ -230,7 +275,7 @@ def _validate_two_job_stop(conn: Any, binding: dict[str, str], parent: str, erro
         not row
         or _digest(row[0]) != binding["authority_row"]
         or _digest(row[1]) != binding["scope_row"]
-        or len(rows) != 2
+        or len(rows) != jobs
         or _digest(rows) != binding["case_job_reservation_rows"]
     ):
         raise AdmissionError(error)
@@ -246,17 +291,21 @@ def proposal(
     authentication_successor: bool = False,
     evaluation_successor: bool = False,
     checker_routing_successor: bool = False,
+    placement_successor: bool = False,
 ) -> dict[str, Any]:
     extension_id = extension_for(
         new_window=new_window,
         authentication_successor=authentication_successor,
         evaluation_successor=evaluation_successor,
         checker_routing_successor=checker_routing_successor,
+        placement_successor=placement_successor,
     )
     snapshot_digest, _, _ = baseline_bindings(extension_id)
     if program_id != PROGRAM_ID or _digest(snapshot) != snapshot_digest:
         raise AdmissionError(
-            "continuation_exact_57_114_140_snapshot_required"
+            "continuation_exact_63_125_151_snapshot_required"
+            if placement_successor
+            else "continuation_exact_57_114_140_snapshot_required"
             if checker_routing_successor
             else "continuation_exact_55_106_132_snapshot_required"
             if evaluation_successor
@@ -291,7 +340,7 @@ def proposal(
         "retained_exceptions": snapshot["retained_liabilities"],
         **capacity_fields(extension_id),
         "period_limits": PERIOD_LIMITS,
-        "campaign_limits": LIMITS,
+        "campaign_limits": selected_limits(extension_id),
         "plan_digest": plan_digest,
         "budget_change": False,
     }
@@ -314,7 +363,7 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
         or core.get("snapshot_digest") != snapshot_digest
         or any(core.get(k) != v for k, v in capacity_fields(extension_id).items())
         or core.get("period_limits") != PERIOD_LIMITS
-        or core.get("campaign_limits") != LIMITS
+        or core.get("campaign_limits") != selected_limits(extension_id)
         or core.get("budget_change") is not False
         or not isinstance(core.get("plan_digest"), str)
         or len(core["plan_digest"]) != 64
@@ -371,12 +420,19 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
         AUTHENTICATION_EXTENSION_ID,
         EVALUATION_EXTENSION_ID,
         CHECKER_ROUTING_EXTENSION_ID,
+        PLACEMENT_EXTENSION_ID,
     }:
         validate_authentication_stop(conn)
-    if extension_id in {EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID}:
+    if extension_id in {
+        EVALUATION_EXTENSION_ID,
+        CHECKER_ROUTING_EXTENSION_ID,
+        PLACEMENT_EXTENSION_ID,
+    }:
         validate_development_stop(conn)
-    if extension_id == CHECKER_ROUTING_EXTENSION_ID:
+    if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID}:
         validate_guided_stop(conn)
+    if extension_id == PLACEMENT_EXTENSION_ID:
+        validate_checker_first_stop(conn)
     prior_members = core.get("basis_members", [])
     basis = core.get("basis", {})
     if (
@@ -434,7 +490,6 @@ def valid_window(
 def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_continuation_packet import producer_bindings
-    from src.workspace.d5_continuation_policy import selected_policy
     from src.workspace.d5_freeze import code_bindings
 
     core = validate_proposal(conn, receipt.get("campaign_extension", {}), fresh=fresh)
@@ -460,7 +515,7 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         or not isinstance(receipt.get("approval_source"), str)
         or not receipt["approval_source"].strip()
         or receipt.get("campaign_revision") != REVISION
-        or receipt.get("limits") != LIMITS
+        or receipt.get("limits") != selected_limits(core["extension_id"])
         or receipt.get("programme_limits") != core["limits"]
         or receipt.get("period_limits") != PERIOD_LIMITS
         or receipt.get("capacity_amendment_approved") is not core["capacity_change"]
@@ -470,7 +525,7 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         or receipt.get("adapter_binding") != qualification_producer()
         or receipt.get("continuation_producer") != producer_bindings()
         or receipt.get("case_order") != selected_policy(core["extension_id"])[0]
-        or receipt.get("stages") != ["B", "C", "D"]
+        or receipt.get("stages") != selected_stages(core["extension_id"])
         or not isinstance(digest, str)
         or len(digest) != 64
         or receipt.get("scope_id") != "d5-" + digest[:24]
@@ -523,7 +578,19 @@ def record_external(
         digest = _digest(receipt)
         # Only the exact stopped authentication parent may coexist. The
         # validation below rechecks its journal, scope and original window.
-        if extension_id == CHECKER_ROUTING_EXTENSION_ID:
+        if extension_id == PLACEMENT_EXTENSION_ID:
+            prior = [
+                row
+                for row in prior
+                if row[0]
+                not in {
+                    WINDOW_EXTENSION_ID,
+                    AUTHENTICATION_EXTENSION_ID,
+                    EVALUATION_EXTENSION_ID,
+                    CHECKER_ROUTING_EXTENSION_ID,
+                }
+            ]
+        elif extension_id == CHECKER_ROUTING_EXTENSION_ID:
             prior = [
                 row
                 for row in prior
@@ -598,7 +665,8 @@ def _bound_scope(
         or data.get("program_amendment_proposal_digest")
         != receipt["campaign_extension"]["proposal_digest"]
         or not isinstance(data.get("cases"), dict)
-        or set(data["cases"]) != set(CASE_MAP)
+        or set(data["cases"])
+        != set(selected_policy(receipt["campaign_extension"]["core"]["extension_id"])[0])
         or _digest(data["cases"]) != receipt["case_bindings_digest"]
         or expires_at != datetime.fromisoformat(receipt["expires_at"])
     ):
@@ -786,7 +854,9 @@ def active(
     ).fetchall()
     recorded = {row[0] for row in rows}
     ancestry = {WINDOW_EXTENSION_ID, AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID}
-    if recorded == ancestry | {CHECKER_ROUTING_EXTENSION_ID}:
+    if recorded == ancestry | {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID}:
+        rows = [row for row in rows if row[0] == PLACEMENT_EXTENSION_ID]
+    elif recorded == ancestry | {CHECKER_ROUTING_EXTENSION_ID}:
         rows = [row for row in rows if row[0] == CHECKER_ROUTING_EXTENSION_ID]
     elif recorded == ancestry:
         rows = [row for row in rows if row[0] == EVALUATION_EXTENSION_ID]

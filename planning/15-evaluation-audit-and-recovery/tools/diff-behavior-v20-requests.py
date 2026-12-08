@@ -19,6 +19,8 @@ from src.workspace.d5_quality_guidance import (
     TARGETED_GUIDANCE_VERSION,
     guidance,
 )
+from src.workspace.d5_repair_placement import REVISION as PLACEMENT_REVISION
+from src.workspace.d5_repair_placement import RULE as PLACEMENT_RULE
 
 
 def _pairs(result: dict[str, Any], case: str) -> list[dict[str, Any]]:
@@ -93,7 +95,9 @@ def main() -> None:
     parser.add_argument("--before", required=True, type=Path)
     parser.add_argument("--after", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--checker-routing", action="store_true")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--checker-routing", action="store_true")
+    variants.add_argument("--repair-placement", action="store_true")
     args = parser.parse_args()
     before = read(args.before / "MOCK-RESULTS.json.gz")
     after = read(args.after / "MOCK-RESULTS.json.gz")
@@ -101,7 +105,9 @@ def main() -> None:
     new_packet = read(args.after / "PACKET.json.gz")
     sources = {c["id"]: c for c in (*new_packet["cases"], *new_packet["probes"])}
     old_order = old_packet["schedule"]
-    if args.checker_routing:
+    if args.repair_placement:
+        assert new_packet["schedule"] == [case for case in old_order if "-probe-" not in case]
+    elif args.checker_routing:
         assert new_packet["schedule"] == old_order[6:] + old_order[:6]
     else:
         assert old_order == new_packet["schedule"]
@@ -117,7 +123,35 @@ def main() -> None:
         ):
             phase = current["phase"]
             assert prior["phase"] == phase
-            if args.checker_routing:
+            if args.repair_placement:
+                if phase == "repair" and "repair_placement_revision" in sources[case]["sealed"]:
+                    for name in ("message", "paired_count"):
+                        before_view, after_view = _display(prior[name]), _display(current[name])
+                        old_ctx, new_ctx = (
+                            b["messages"][0]["content"] for b in (before_view, after_view)
+                        )
+                        assert new_ctx.pop("repair_placement_revision") == PLACEMENT_REVISION
+                        assert new_ctx.pop("coverage_wire_rule") == PLACEMENT_RULE
+                        old_ctx.pop("coverage_wire_rule")
+                        assert new_ctx["authoring_guidance"]["revision"] == PLACEMENT_REVISION
+                        for ctx in (old_ctx, new_ctx):
+                            for key in (
+                                "identity_contract",
+                                "authoring_guidance",
+                                "comparison_contract",
+                                "request_quality_rule",
+                            ):
+                                ctx.pop(key)
+                        assert old_ctx == new_ctx
+                        assert (
+                            before_view["output_config"]["format"]["schema"]
+                            != after_view["output_config"]["format"]["schema"]
+                        )
+                        assert prior[name] != current[name]
+                    assert prior["paired_count_digest"] != current["paired_count_digest"]
+                else:
+                    assert prior == current, f"unrelated SDK request changed: {case}/{phase}"
+            elif args.checker_routing:
                 if phase in {"check", "recheck"}:
                     _compare_checker_routing(prior["message"], current["message"])
                     _compare_checker_routing(prior["paired_count"], current["paired_count"])
@@ -158,7 +192,8 @@ def main() -> None:
                     )
                 )
         bindings[case] = rows
-    assert sum(map(len, bindings.values())) == 28
+    count = 24 if args.repair_placement else 28
+    assert sum(map(len, bindings.values())) == count
     for filename, capture in (
         ("REQUESTS-BEFORE.json.gz", captured_before),
         ("REQUESTS-AFTER.json.gz", captured_after),
@@ -178,7 +213,14 @@ def main() -> None:
         },
     )
     (args.out / "TRANSMITTED-REQUEST-DIFF.patch").write_text("".join(diff))
-    print("PASS: exact SDK request bodies and 28 paired-count bindings; 4 probes byte-equivalent")
+    if args.repair_placement:
+        print(
+            "PASS: exact SDK request bodies and 24 paired-count bindings; only four claim-bearing comparison repairs changed"
+        )
+    else:
+        print(
+            "PASS: exact SDK request bodies and 28 paired-count bindings; 4 probes byte-equivalent"
+        )
     if args.checker_routing:
         print(
             "PASS: 12 check/recheck pairs changed only in the sealed checker rubric; 12 draft/repair pairs unchanged"

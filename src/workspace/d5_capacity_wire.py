@@ -139,6 +139,39 @@ def build_wire(request: dict[str, Any]) -> dict[str, Any]:
         value["comparison_contract"] = (
             "Coverage is the single authoritative mapping. Do not emit comparison_claims or comparison_basis. An answer reference for a comparison must be an actual comparative finding with separately cited evidence handles from all necessary sources. Qualitative method contrasts require supported method descriptions, not necessarily common benchmarks. Empirical performance conclusions require compatible evaluation tasks, comparators, metric definitions and conditions. Source notes stay context if the requested comparison is unanswered; partial retains every gap and earns no full answer credit. Support, atomicity, qualifications and actual request relevance are checked independently."
         )
+    system_draft = DRAFT_SYSTEM
+    if "repair_placement_revision" in value:
+        from src.workspace.d5_repair_placement import REVISION, RULE
+
+        if not comparison or phase != "repair" or value["repair_placement_revision"] != REVISION:
+            raise ValueError("repair_placement_stage_or_revision_drift")
+        value["coverage_wire_rule"] = RULE
+        value["authoring_guidance"] = {
+            "revision": REVISION,
+            "text": (
+                "Use the repair coverage_wire_rule. Address the prior checker's specific "
+                "findings, preserving the exact selected evidence and material qualifications. "
+                "Make each comparative claim independently testable as a whole and cite each "
+                "necessary source. Never turn parallel source notes into a comparative answer. "
+                "This is the single permitted repair and it requires a fresh recheck."
+            ),
+        }
+        value["comparison_contract"] = value["comparison_contract"].replace(
+            "Coverage is the single authoritative mapping.",
+            "The placements inside claims are the only model-authored part mapping.",
+        ).replace("An answer reference for a comparison", "An answer placement for a comparison")
+        value["request_quality_rule"] = value["request_quality_rule"].replace(
+            "useful answer refs", "useful answer placements"
+        )
+        value["identity_contract"] = (
+            "Claims use server-assigned c1,c2 and later positions. Use those positional IDs "
+            "in sections and questions only. Claim placements are the only answer/context mapping."
+        )
+        system_draft = DRAFT_SYSTEM.replace(
+            "Coverage is the sole request-to-claim mapping; never emit claims.part_ids.",
+            "Declare each claim's requested-part and answer/context role inside that claim. "
+            "Coverage rows contain status and gaps only.",
+        )
     selected = ROUTES["check_recheck_probe" if phase == "check" else "draft_repair"]
     wire = _build_request_kwargs(
         profile=RequestProfile(selected["model"], None, False, selected["effort"], True),
@@ -159,7 +192,7 @@ def build_wire(request: dict[str, Any]) -> dict[str, Any]:
             if keyed and phase == "check"
             else CHECK_SYSTEM
             if phase == "check"
-            else DRAFT_SYSTEM
+            else system_draft
         ),
         cache_system=False,
         max_tokens=selected["output_tokens"],

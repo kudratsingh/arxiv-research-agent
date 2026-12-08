@@ -72,10 +72,11 @@ def enabled(settings: dict[str, Any]) -> bool:
 
 
 def limits_for(settings: dict[str, Any]) -> dict[str, Any]:
-    from src.workspace.d5_continuation_policy import LIMITS as CONTINUATION_LIMITS
     from src.workspace.d5_continuation_policy import enabled as continuation
+    from src.workspace.d5_continuation_policy import selected_limits
+
     if continuation(settings):
-        return CONTINUATION_LIMITS
+        return selected_limits(settings.get("d5_continuation_variant", ""))
     from src.workspace.d5_campaign_v14_policy import LIMITS as V14_LIMITS
     from src.workspace.d5_campaign_v14_policy import enabled as v14
     from src.workspace.d5_campaign_v15_policy import LIMITS as V15_LIMITS
@@ -224,7 +225,11 @@ def guard(
     from src.workspace.qualification_budget import census
 
     limits = limits_for(settings)
-    if bound["limits"] != limits or bound["stages"] != ["B", "C", "D"]:
+    from src.workspace.d5_continuation_policy import selected_stages
+
+    if bound["limits"] != limits or bound["stages"] != selected_stages(
+        settings.get("d5_continuation_variant", "")
+    ):
         raise AdmissionError("campaign_scope_binding_drift")
     guard_order(conn, {**bound, "id": settings["d5_scope_id"]}, settings["d5_case_id"])
     history = census(conn, owner, members=bound["members"])
