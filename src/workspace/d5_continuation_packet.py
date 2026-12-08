@@ -41,6 +41,8 @@ def producer_bindings() -> dict[str, str]:
         "d5_behavior_scoring.py",
         "d5_quality_guidance.py",
         "d5_qualification_secret.py",
+        # Keep the repair-only binding here rather than growing the shared
+        # producer in older calibration inputs with fixed size limits.
         "d5_repair_placement.py",
     )
     return {

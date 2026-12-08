@@ -136,7 +136,6 @@ def qualification_producer() -> dict[str, Any]:
         "workspace/d5_campaign.py",
         "workspace/d5_campaign_report.py",
         "workspace/d5_report_binding.py",
-        "workspace/d5_repair_placement.py",
         "workspace/d5_answerability.py",
         "workspace/assistance_compact_draft.py",
         "workspace/assistance_compact_checks.py",

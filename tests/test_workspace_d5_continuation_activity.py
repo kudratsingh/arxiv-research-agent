@@ -51,7 +51,11 @@ def bound_activity():
         key: {"owner": actor, "input_digest": input_digest, "operation": "workflow"}
         for key in CASE_MAP
     }
-    core = {"basis_members": historical, "basis": {"contact_checkpoints": {"old-job": {}}}}
+    core = {
+        "extension_id": authority.EXTENSION_ID,
+        "basis_members": historical,
+        "basis": {"contact_checkpoints": {"old-job": {}}},
+    }
     receipt = {
         "scope_id": scope_id,
         "packet_digest": "frozen-packet",
