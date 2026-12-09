@@ -22,6 +22,8 @@ LIMITS: dict[str, Any] = {
 }
 PLACEMENT_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-repair-placement-v1"
 PAIR_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-comparison-pair-v1"
+LAUNCH_RECOVERY_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-comparison-pair-launch-v1"
+PAIR_EXTENSIONS = frozenset({PAIR_EXTENSION_ID, LAUNCH_RECOVERY_EXTENSION_ID})
 PAIR_LIMITS = {**LIMITS, "jobs": 5, "messages": 20, "counts": 20, "new_usd": "6.00"}
 PLACEMENT_LIMITS = {**LIMITS, "jobs": 6, "messages": 24, "counts": 24, "new_usd": "7.20"}
 PLACEMENT_PROBE_EVIDENCE_DIGEST = "71b09f6444b802235c301324337e458cd97ca5deb19f72bcd45f773a347e4d3a"
@@ -64,13 +66,13 @@ CHECKER_FIRST_PROGRESSION = {
 
 
 def selected_limits(extension_id: str) -> dict[str, Any]:
-    if extension_id == PAIR_EXTENSION_ID:
+    if extension_id in PAIR_EXTENSIONS:
         return PAIR_LIMITS
     return PLACEMENT_LIMITS if extension_id == PLACEMENT_EXTENSION_ID else LIMITS
 
 
 def selected_stages(extension_id: str) -> list[str]:
-    return ["B", "C"] if extension_id in {PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID} else ["B", "C", "D"]
+    return ["B", "C"] if extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS} else ["B", "C", "D"]
 
 
 def selected_policy(extension_id: str) -> tuple[list[str], dict[str, Any]]:
@@ -79,7 +81,7 @@ def selected_policy(extension_id: str) -> tuple[list[str], dict[str, Any]]:
     order = list(CASE_MAP)
     if extension_id == CHECKER_ROUTING_EXTENSION_ID:
         return order[6:] + order[:6], CHECKER_FIRST_PROGRESSION
-    if extension_id == PAIR_EXTENSION_ID:
+    if extension_id in PAIR_EXTENSIONS:
         return order[1:6], {
             **PROGRESSION,
             "revision": "paired-comparison-repair-with-bound-learn-v20.5",

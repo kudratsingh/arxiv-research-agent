@@ -14,7 +14,7 @@ from src.workspace.admission import AdmissionError, _digest
 from src.workspace.d5_continuation_policy import (
     CASE_MAP,
     DEADLINES,
-    PAIR_EXTENSION_ID,
+    PAIR_EXTENSIONS,
     PERIOD_LIMITS,
     PLACEMENT_EXTENSION_ID,
     PLACEMENT_PROBE_EVIDENCE_DIGEST,
@@ -86,7 +86,7 @@ def _guidance_revision(extension_id: str) -> str:
     return (
         TARGETED_GUIDANCE_VERSION
         if extension_id
-        in {EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}
+        in {EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}
         else GUIDANCE_VERSION
     )
 
@@ -103,10 +103,10 @@ def _upgrade(case: dict[str, Any], *, probe: bool, extension_id: str) -> dict[st
         from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION
 
         value["quality_guidance_revision"] = _guidance_revision(extension_id)
-        if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}:
+        if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}:
             value["checker_guidance_revision"] = CHECKER_GUIDANCE_VERSION
         if (
-            extension_id in {PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}
+            extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}
             and value["response_purpose"] == "research_comparison"
             and "answer" in value["task_policy"]["allowed_dispositions"]
         ):
@@ -114,7 +114,7 @@ def _upgrade(case: dict[str, Any], *, probe: bool, extension_id: str) -> dict[st
             from src.workspace.d5_repair_placement import REVISION as REPAIR_PLACEMENT
 
             value["repair_placement_revision"] = (
-                PAIR_REVISION if extension_id == PAIR_EXTENSION_ID
+                PAIR_REVISION if extension_id in PAIR_EXTENSIONS
                 and any(p["kind"] == "comparison" for p in value["task_policy"]["requested_parts"])
                 else REPAIR_PLACEMENT
             )
@@ -135,8 +135,8 @@ def metadata(extension_id: str = "") -> dict[str, Any]:
     from src.workspace.d5_repair_placement import PAIR_REVISION
     from src.workspace.d5_repair_placement import REVISION as PLACEMENT_REVISION
 
-    paired = extension_id == PAIR_EXTENSION_ID
-    placement = extension_id in {PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}
+    paired = extension_id in PAIR_EXTENSIONS
+    placement = extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}
     checker_routing = extension_id == CHECKER_ROUTING_EXTENSION_ID or placement
     return {
         **({"checker_guidance_revision": CHECKER_GUIDANCE_VERSION} if checker_routing else {}),
@@ -201,6 +201,7 @@ def freeze(
     checker_routing_successor: bool = False,
     historical_probe_evidence: dict[str, Any] | None = None,
     pair_successor: bool = False,
+    launch_recovery: bool = False,
 ) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
@@ -226,8 +227,9 @@ def freeze(
         authentication_successor=authentication_successor,
         evaluation_successor=evaluation_successor,
         checker_routing_successor=checker_routing_successor,
-        placement_successor=historical_probe_evidence is not None and not pair_successor,
+        placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery),
         pair_successor=pair_successor,
+        launch_recovery=launch_recovery,
     )
     snapshot_digest, _, _ = baseline_bindings(extension)
     guidance_revision = _guidance_revision(extension)
@@ -317,8 +319,9 @@ def freeze(
             authentication_successor=authentication_successor,
             evaluation_successor=evaluation_successor,
             checker_routing_successor=checker_routing_successor,
-            placement_successor=historical_probe_evidence is not None and not pair_successor,
+            placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery),
             pair_successor=pair_successor,
+            launch_recovery=launch_recovery,
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -387,7 +390,7 @@ def verify_packet(p: dict[str, Any]) -> None:
         "development_reuse",
         "continuation_lineage",
     }
-    if extension_id in {PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}:
+    if extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}:
         revised.add("historical_probe_evidence")
         if _digest(p.get("historical_probe_evidence")) != PLACEMENT_PROBE_EVIDENCE_DIGEST:
             raise AdmissionError("continuation_original_probe_evidence_drift")
@@ -419,7 +422,7 @@ def verify_packet(p: dict[str, Any]) -> None:
     if p.get("scoring") != expected_scoring:
         raise AdmissionError("continuation_frozen_substantive_threshold_drift")
     original = {c["id"]: c for c in (*old["cases"], *old["probes"])}
-    if extension_id == PAIR_EXTENSION_ID:
+    if extension_id in PAIR_EXTENSIONS:
         learn = _upgrade(original["campaign-dev-learn"], probe=False, extension_id=extension_id)
         if _digest(learn["candidate_initial_wire"]) != expected_metadata["development_reuse"]["draft_request_digest"]:
             raise AdmissionError("continuation_historical_learn_request_drift")
@@ -551,7 +554,7 @@ def compile_packet(p: dict[str, Any]) -> dict[str, Any]:
                 name: p["code"][f"src/workspace/{name}"]
                 for name in raw["settings"]["comparison_producer"]
             }
-        if extension in {PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}:
+        if extension in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}:
             raw["settings"]["d5_continuation_variant"] = extension
         compiled[c["id"]] = {
             "owner": actor,
@@ -609,7 +612,7 @@ def _template(p: dict[str, Any]) -> dict[str, Any]:
         "programme_limits": core["limits"],
         "period_limits": PERIOD_LIMITS,
         "programme_expires_at": core["programme_expiry"],
-        **({"learn_recheck_reuse_approved": False} if core["extension_id"] == PAIR_EXTENSION_ID else {}),
+        **({"learn_recheck_reuse_approved": False} if core["extension_id"] in PAIR_EXTENSIONS else {}),
         **(
             {"programme_window_approved": False}
             if core["expiry_policy"]["programme_renewal"]

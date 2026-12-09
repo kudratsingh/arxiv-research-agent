@@ -3,25 +3,56 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from psycopg_pool import ConnectionPool
 
 from src.workspace.admission import AdmissionError
-from src.workspace.d5_benchmark import database, read
+from src.workspace.d5_benchmark import database, read, write
 from src.workspace.d5_continuation_authority import (
     AUTHENTICATION_EXTENSION_ID,
     CHECKER_ROUTING_EXTENSION_ID,
     EVALUATION_EXTENSION_ID,
-    PAIR_EXTENSION_ID,
+    PAIR_EXTENSIONS,
     PLACEMENT_EXTENSION_ID,
     active,
 )
 from src.workspace.d5_continuation_packet import verify_packet
 from src.workspace.d5_qualification_secret import qualification_environment
+from src.workspace.store import WorkspaceStore
+
+SUCCESSOR_EXTENSIONS = frozenset({
+    AUTHENTICATION_EXTENSION_ID,
+    CHECKER_ROUTING_EXTENSION_ID,
+    EVALUATION_EXTENSION_ID,
+    PLACEMENT_EXTENSION_ID,
+    *PAIR_EXTENSIONS,
+})
+
+
+def successor_extension(packet: dict) -> str:
+    extension = packet["campaign_extension"]["core"]["extension_id"]
+    if extension not in SUCCESSOR_EXTENSIONS:
+        raise AdmissionError("d5_authentication_successor_packet_required")
+    return extension
+
+
+def fixture_database(url: str) -> ConnectionPool:
+    parsed = urlsplit(url)
+    if (
+        os.environ.get("WORKSPACE_D5_OFFLINE") != "1"
+        or os.environ.get("ANTHROPIC_API_KEY") != "local-preview-disabled"
+        or parsed.hostname not in {"127.0.0.1", "localhost"}
+        or parsed.port == 15488
+        or parsed.path != "/workspace_d5_tests"
+    ):
+        raise AdmissionError("d5_successor_disposable_fixture_required")
+    return ConnectionPool(url, min_size=1, max_size=3)
 
 
 def check_credential() -> None:
@@ -44,10 +75,18 @@ def check_credential() -> None:
     )
 
 
-def verify_first_dispatch(pool: ConnectionPool, packet: dict, scope: str) -> None:
+def verify_first_dispatch(
+    pool: ConnectionPool, packet: dict, scope: str, *, offline_fixture: bool = False
+) -> None:
+    extension = successor_extension(packet)
     proposal = packet["campaign_extension"]["proposal_digest"]
     with pool.connection() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        fixture = bool(conn.execute("SELECT 1 FROM workspace_d5_fixture_marker").fetchone())
+        if fixture != offline_fixture or (
+            offline_fixture and not conn.execute("SELECT current_schema()").fetchone()[0].startswith("ws_test_campaign_")
+        ):
+            raise AdmissionError("d5_successor_disposable_fixture_required")
         found = active(conn, packet["program_id"], proposal)
         if not found:
             raise AdmissionError("d5_successor_external_approval_required")
@@ -58,9 +97,10 @@ def verify_first_dispatch(pool: ConnectionPool, packet: dict, scope: str) -> Non
         ).fetchone()
         if (
             receipt["scope_id"] != scope
-            or receipt["transport_mode"] != "provider"
-            or receipt["authorization_kind"] != "owner"
-            or core["extension_id"] not in {AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID, CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}
+            or receipt["packet_digest"] != packet["packet_digest"]
+            or receipt["transport_mode"] != ("mock" if offline_fixture else "provider")
+            or receipt["authorization_kind"] != ("offline_fixture" if offline_fixture else "owner")
+            or core["extension_id"] != extension
             or row != ("active",)
             or conn.execute(
                 "SELECT 1 FROM workspace_generation_jobs WHERE owner=ANY(%s)",
@@ -70,24 +110,21 @@ def verify_first_dispatch(pool: ConnectionPool, packet: dict, scope: str) -> Non
             raise AdmissionError("d5_successor_active_unused_scope_required")
 
 
-def run(packet_path: Path, out: Path) -> int:
+def run(packet_path: Path, out: Path, *, offline_fixture: bool = False) -> int:
     packet = read(packet_path)
     verify_packet(packet)
-    if packet["campaign_extension"]["core"]["extension_id"] not in {
-        AUTHENTICATION_EXTENSION_ID,
-        CHECKER_ROUTING_EXTENSION_ID,
-        EVALUATION_EXTENSION_ID,
-        PLACEMENT_EXTENSION_ID,
-    }:
-        raise AdmissionError("d5_authentication_successor_packet_required")
-    if out.exists() or any(
-        out.resolve().is_relative_to(Path(prefix))
-        for prefix in ("/tmp", "/private/tmp", "/private/var/folders")
+    successor_extension(packet)
+    if out.exists() or (
+        not offline_fixture and any(
+            out.resolve().is_relative_to(Path(prefix))
+            for prefix in ("/tmp", "/private/tmp", "/private/var/folders")
+        )
     ):
         raise AdmissionError("d5_new_permanent_run_directory_required")
     scope = "d5-" + packet["packet_digest"][:24]
     url = os.environ["D5_POSTGRES_URL"]
-    with database(url) as pool, pool.connection() as lock:
+    connect = fixture_database if offline_fixture else database
+    with connect(url) as pool, pool.connection() as lock:
         # Hold the session lock across the sealed CLI. The production admission
         # still independently validates authorization and each contact.
         if not lock.execute(
@@ -95,7 +132,18 @@ def run(packet_path: Path, out: Path) -> int:
             ("d5-auth-successor-launch:" + scope,),
         ).fetchone()[0]:
             raise AdmissionError("d5_successor_runner_already_active")
-        verify_first_dispatch(pool, packet, scope)
+        verify_first_dispatch(pool, packet, scope, offline_fixture=offline_fixture)
+        if offline_fixture:
+            from src.workspace.d5_campaign import run as campaign_run
+            from src.workspace.d5_comparison_transport import ComparisonCampaignTransport
+
+            report = asyncio.run(campaign_run(
+                WorkspaceStore(pool), packet, offline=True,
+                transport_factory=lambda case: ComparisonCampaignTransport(case, repair_all=True),
+            ))
+            out.mkdir(mode=0o700)
+            write(out / "results.json", report)
+            return int(report["stop"] is not None)
         env = qualification_environment()
         key = env["ANTHROPIC_API_KEY"]
         out.mkdir(mode=0o700)
@@ -138,13 +186,16 @@ def main() -> None:
     parser.add_argument("verb", choices=("check-credential", "run"))
     parser.add_argument("--packet", type=Path)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--offline-fixture", action="store_true", help="Use only registered mock authority and disposable storage.")
     args = parser.parse_args()
     if args.verb == "check-credential":
+        if args.offline_fixture:
+            parser.error("--offline-fixture applies only to run")
         check_credential()
     elif args.packet is None or args.out is None:
         parser.error("run requires the approved packet and a new permanent output directory")
     else:
-        raise SystemExit(run(args.packet, args.out))
+        raise SystemExit(run(args.packet, args.out, offline_fixture=args.offline_fixture))
 
 
 if __name__ == "__main__":

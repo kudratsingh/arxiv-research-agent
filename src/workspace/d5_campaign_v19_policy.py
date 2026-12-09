@@ -118,11 +118,11 @@ def development_contract(conn: Any, scope_id: str, case_id: str) -> dict[str, An
 def require_development_contracts(conn: Any, bound: dict[str, Any]) -> list[dict[str, Any]]:
     required = [k for k, v in bound["cases"].items() if v["stage"] == "B"]
     from src.workspace.d5_continuation_authority import bound_learn_contract
-    from src.workspace.d5_continuation_policy import PAIR_EXTENSION_ID
+    from src.workspace.d5_continuation_policy import PAIR_EXTENSIONS
 
     authorization = bound.get("authorization_record", {})
     extension = authorization.get("campaign_extension", {}).get("core", {}).get("extension_id")
-    if extension == PAIR_EXTENSION_ID and required == ["continuation-v20-dev-compare"]:
+    if extension in PAIR_EXTENSIONS and required == ["continuation-v20-dev-compare"]:
         return [
             bound_learn_contract(conn, authorization),
             development_contract(conn, bound["id"], required[0]),

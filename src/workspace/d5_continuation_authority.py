@@ -7,13 +7,17 @@ operator with an exact externally approved packet may insert a new scope receipt
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
 from src.workspace.admission import AdmissionError, _digest
 from src.workspace.d5_continuation_policy import (
+    LAUNCH_RECOVERY_EXTENSION_ID,
     PAIR_EXTENSION_ID,
+    PAIR_EXTENSIONS,
     PERIOD_LIMITS,
     PLACEMENT_EXTENSION_ID,
     PROGRAM_LIMITS,
@@ -39,6 +43,20 @@ EXTENSION_IDS = (
     CHECKER_ROUTING_EXTENSION_ID,
     PLACEMENT_EXTENSION_ID,
     PAIR_EXTENSION_ID,
+    LAUNCH_RECOVERY_EXTENSION_ID,
+)
+LAUNCH_RECOVERY_SNAPSHOT = "7242fdef19021beed86cb980761d9776704efeb15bc176d7c8940b3ac87e7be8"
+LAUNCH_RECOVERY_MEMBERS = "bea11b9918e7801b17cbd774c6a120838004d6835ec93041df2cd42ec4604edd"
+UNUSED_PAIR_GRANT = {
+    "scope_id": "d5-4227263def1c3ff5946eb678",
+    "packet_digest": "4227263def1c3ff5946eb67825e5301dc9e46c9300a457f8186b78a62d928eab",
+    "authorization_digest": "dfc82d3995445a17a72d793c64f08831f6f3f73deef4792fee1a39351bee3699",
+    "proposal_digest": "4a2f0bcbb8d00040fde43a184798eb69e1a44e938e90f06f64faa9486385ca36",
+    "authority_row": "7b2d5cade492d1774780281c36dd2e35e4cf317ea103e83174d50e5e95b89cf8",
+    "scope_row": "1fad65d21b743680cee00af4c97583b44eb8adf8fe091c6009907c2e9b147a04",
+}
+LAUNCHER_PATH = Path(__file__).resolve().parents[2] / (
+    "planning/15-evaluation-audit-and-recovery/tools/run-approved-d5-auth-successor.py"
 )
 PAIR_SNAPSHOT = "f8ac716102a2514b74311a5a0e563ed6cf67778edb7426319d306fc4c206d416"
 PAIR_MEMBERS = "a74759dd2c09a9629cba6a3cff81518552ad8cf602df04b0e4cdc32515f80106"
@@ -130,7 +148,7 @@ def window_fields(extension_id: str) -> dict[str, Any]:
         EVALUATION_EXTENSION_ID,
         CHECKER_ROUTING_EXTENSION_ID,
         PLACEMENT_EXTENSION_ID,
-        PAIR_EXTENSION_ID,
+        *PAIR_EXTENSIONS,
     }:
         return {
             "extension_id": extension_id,
@@ -140,17 +158,25 @@ def window_fields(extension_id: str) -> dict[str, Any]:
             "stopped_authentication": dict(STOPPED_AUTHENTICATION),
             **(
                 {"stopped_guided": dict(STOPPED_GUIDED)}
-                if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}
+                if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}
                 else {}
             ),
             **(
                 {"stopped_checker_first": dict(STOPPED_CHECKER_FIRST)}
-                if extension_id in {PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}
+                if extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}
                 else {}
             ),
             **(
                 {"stopped_placement": dict(STOPPED_PLACEMENT), "learn_recheck_reuse": dict(BOUND_LEARN)}
-                if extension_id == PAIR_EXTENSION_ID
+                if extension_id in PAIR_EXTENSIONS
+                else {}
+            ),
+            **(
+                {
+                    "superseded_unused_grant": dict(UNUSED_PAIR_GRANT),
+                    "launcher_sha256": sha256(LAUNCHER_PATH.read_bytes()).hexdigest(),
+                }
+                if extension_id == LAUNCH_RECOVERY_EXTENSION_ID
                 else {}
             ),
         }
@@ -171,6 +197,8 @@ def window_fields(extension_id: str) -> dict[str, Any]:
 
 
 def capacity_fields(extension_id: str) -> dict[str, Any]:
+    if extension_id == LAUNCH_RECOVERY_EXTENSION_ID:
+        return {"limits": {**PROGRAM_LIMITS, "new_jobs": 70}, "capacity_change": False}
     if extension_id == PAIR_EXTENSION_ID:
         return {
             "limits": {**PROGRAM_LIMITS, "new_jobs": 70},
@@ -206,6 +234,7 @@ def extension_for(
     checker_routing_successor: bool = False,
     placement_successor: bool = False,
     pair_successor: bool = False,
+    launch_recovery: bool = False,
 ) -> str:
     selected = [
         extension
@@ -216,6 +245,7 @@ def extension_for(
             (checker_routing_successor, CHECKER_ROUTING_EXTENSION_ID),
             (placement_successor, PLACEMENT_EXTENSION_ID),
             (pair_successor, PAIR_EXTENSION_ID),
+            (launch_recovery, LAUNCH_RECOVERY_EXTENSION_ID),
         )
         if enabled
     ]
@@ -225,6 +255,8 @@ def extension_for(
 
 
 def baseline_bindings(extension_id: str) -> tuple[str, str, str]:
+    if extension_id == LAUNCH_RECOVERY_EXTENSION_ID:
+        return LAUNCH_RECOVERY_SNAPSHOT, LAUNCH_RECOVERY_MEMBERS, PAIR_HISTORY
     if extension_id == PAIR_EXTENSION_ID:
         return PAIR_SNAPSHOT, PAIR_MEMBERS, PAIR_HISTORY
     if extension_id == PLACEMENT_EXTENSION_ID:
@@ -295,6 +327,44 @@ def validate_placement_stop(conn: Any) -> None:
         PLACEMENT_EXTENSION_ID,
         "continuation_stopped_placement_receipt_drift",
     )
+
+
+def validate_unused_pair(conn: Any, *, revocation_required: bool = False) -> None:
+    """Prove the exact superseded grant has no activity and retain its 70-job ceiling."""
+    b = UNUSED_PAIR_GRANT
+    row = conn.execute(
+        "SELECT to_jsonb(a),to_jsonb(s) FROM workspace_d5_keyed_continuations a "
+        "JOIN workspace_d5_scopes s USING(scope_id) WHERE a.extension_id=%s AND a.scope_id=%s",
+        (PAIR_EXTENSION_ID, b["scope_id"]),
+    ).fetchone()
+    if (
+        not row
+        or _digest(row[0]) != b["authority_row"]
+        or _digest(row[1]) != b["scope_row"]
+        or row[0]["record"]["programme_limits"] != {**PROGRAM_LIMITS, "new_jobs": 70}
+        or conn.execute(
+            "SELECT 1 FROM workspace_generation_jobs WHERE owner=ANY(%s)",
+            (row[0]["record"]["members"],),
+        ).fetchone()
+        or conn.execute(
+            "SELECT 1 FROM workspace_d5_case_runs WHERE scope_id=%s UNION ALL "
+            "SELECT 1 FROM workspace_d5_campaign_outcomes WHERE scope_id=%s",
+            (b["scope_id"], b["scope_id"]),
+        ).fetchone()
+    ):
+        raise AdmissionError("continuation_unused_pair_grant_drift")
+    revocation = conn.execute(
+        "SELECT record FROM workspace_d5_keyed_continuation_revocations WHERE extension_id=%s",
+        (PAIR_EXTENSION_ID,),
+    ).fetchone()
+    if not revocation:
+        if revocation_required:
+            raise AdmissionError("continuation_prior_unused_pair_revocation_required")
+        return
+    if any(revocation[0].get(key) != b[key] for key in (
+        "scope_id", "packet_digest", "authorization_digest", "proposal_digest",
+    )) or not revocation[0].get("revoked_by"):
+        raise AdmissionError("continuation_unused_pair_revocation_drift")
 
 
 def bound_learn_contract(conn: Any, authorization: dict[str, Any]) -> dict[str, Any]:
@@ -374,6 +444,7 @@ def proposal(
     checker_routing_successor: bool = False,
     placement_successor: bool = False,
     pair_successor: bool = False,
+    launch_recovery: bool = False,
 ) -> dict[str, Any]:
     extension_id = extension_for(
         new_window=new_window,
@@ -382,11 +453,14 @@ def proposal(
         checker_routing_successor=checker_routing_successor,
         placement_successor=placement_successor,
         pair_successor=pair_successor,
+        launch_recovery=launch_recovery,
     )
     snapshot_digest, _, _ = baseline_bindings(extension_id)
     if program_id != PROGRAM_ID or _digest(snapshot) != snapshot_digest:
         raise AdmissionError(
-            "continuation_exact_65_132_158_snapshot_required"
+            "continuation_exact_unused_launcher_snapshot_required"
+            if launch_recovery
+            else "continuation_exact_65_132_158_snapshot_required"
             if pair_successor
             else "continuation_exact_63_125_151_snapshot_required"
             if placement_successor
@@ -506,22 +580,24 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
         EVALUATION_EXTENSION_ID,
         CHECKER_ROUTING_EXTENSION_ID,
         PLACEMENT_EXTENSION_ID,
-        PAIR_EXTENSION_ID,
+        *PAIR_EXTENSIONS,
     }:
         validate_authentication_stop(conn)
     if extension_id in {
         EVALUATION_EXTENSION_ID,
         CHECKER_ROUTING_EXTENSION_ID,
         PLACEMENT_EXTENSION_ID,
-        PAIR_EXTENSION_ID,
+        *PAIR_EXTENSIONS,
     }:
         validate_development_stop(conn)
-    if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}:
+    if extension_id in {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}:
         validate_guided_stop(conn)
-    if extension_id in {PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}:
+    if extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}:
         validate_checker_first_stop(conn)
-    if extension_id == PAIR_EXTENSION_ID:
+    if extension_id in PAIR_EXTENSIONS:
         validate_placement_stop(conn)
+    if extension_id == LAUNCH_RECOVERY_EXTENSION_ID:
+        validate_unused_pair(conn)
     prior_members = core.get("basis_members", [])
     basis = core.get("basis", {})
     if (
@@ -608,7 +684,7 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         or receipt.get("programme_limits") != core["limits"]
         or receipt.get("period_limits") != PERIOD_LIMITS
         or receipt.get("capacity_amendment_approved") is not core["capacity_change"]
-        or (core["extension_id"] == PAIR_EXTENSION_ID and receipt.get("learn_recheck_reuse_approved") is not True)
+        or (core["extension_id"] in PAIR_EXTENSIONS and receipt.get("learn_recheck_reuse_approved") is not True)
         or receipt.get("budget_adjustment_approved") is not False
         or receipt.get("historical_uncertainty_exception_approved") is not True
         or receipt.get("code_bindings") != code_bindings()
@@ -629,8 +705,10 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         )
     ):
         raise AdmissionError("continuation_exact_external_authorization_required")
-    if core["extension_id"] == PAIR_EXTENSION_ID:
+    if core["extension_id"] in PAIR_EXTENSIONS:
         bound_learn_contract(conn, receipt)
+    if core["extension_id"] == LAUNCH_RECOVERY_EXTENSION_ID:
+        validate_unused_pair(conn, revocation_required=True)
     expected = receipt.get("source_bindings", {})
     actual = {
         label: {
@@ -670,7 +748,9 @@ def record_external(
         digest = _digest(receipt)
         # Only the exact stopped authentication parent may coexist. The
         # validation below rechecks its journal, scope and original window.
-        if extension_id == PAIR_EXTENSION_ID:
+        if extension_id == LAUNCH_RECOVERY_EXTENSION_ID:
+            prior = [row for row in prior if row[0] == extension_id or row[0] == EXTENSION_ID]
+        elif extension_id == PAIR_EXTENSION_ID:
             prior = [row for row in prior if row[0] not in {
                 WINDOW_EXTENSION_ID, AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID,
                 CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID,
@@ -835,6 +915,8 @@ def revoke_external(
     store: Any,
     packet: dict[str, Any],
     authorization: dict[str, Any],
+    *,
+    unused_pair_only: bool = False,
 ) -> dict[str, Any]:
     """Withdraw the stored v20 grant, including expired or partially recorded grants."""
     approved_by = authorization.get("approved_by")
@@ -874,6 +956,10 @@ def revoke_external(
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("evaluation:" + PROGRAM_ID,)
         )
+        if unused_pair_only:
+            if extension_id != PAIR_EXTENSION_ID or scope_id != UNUSED_PAIR_GRANT["scope_id"]:
+                raise AdmissionError("continuation_unused_pair_closeout_scope_mismatch")
+            validate_unused_pair(conn)
         row = conn.execute(
             "SELECT program_id,record,authorization_digest,proposal_digest,packet_digest,scope_id,"
             "expires_at,programme_expires_at,predecessor_extension_id,predecessor_authorization_digest "
@@ -951,7 +1037,9 @@ def active(
     ).fetchall()
     recorded = {row[0] for row in rows}
     ancestry = {WINDOW_EXTENSION_ID, AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID}
-    if recorded == ancestry | {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}:
+    if recorded == ancestry | {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}:
+        rows = [row for row in rows if row[0] == LAUNCH_RECOVERY_EXTENSION_ID]
+    elif recorded == ancestry | {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}:
         rows = [row for row in rows if row[0] == PAIR_EXTENSION_ID]
     elif recorded == ancestry | {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID}:
         rows = [row for row in rows if row[0] == PLACEMENT_EXTENSION_ID]
