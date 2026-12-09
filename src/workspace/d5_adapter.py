@@ -1191,10 +1191,8 @@ class D5Adapter(QualificationAdapter):
                 k: workflow_view[k] for k in ("gaps", "questions", "proposal", "abstention")
             }
             if "repair_placement_revision" in sealed:
-                from src.workspace.d5_repair_placement import REVISION, configure
+                from src.workspace.d5_repair_placement import configure
 
-                if sealed["repair_placement_revision"] != REVISION:
-                    raise AdmissionError("repair_placement_stage_or_revision_drift")
                 configure(value, sealed)
         body = self._wire(value)
         if phase == "draft" and _digest(body) != sealed["candidate_initial_wire_digest"]:

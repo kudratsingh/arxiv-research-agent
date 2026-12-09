@@ -141,13 +141,15 @@ def build_wire(request: dict[str, Any]) -> dict[str, Any]:
         )
     system_draft = DRAFT_SYSTEM
     if "repair_placement_revision" in value:
-        from src.workspace.d5_repair_placement import REVISION, RULE
+        from src.workspace.d5_repair_placement import PAIR_REVISION, PAIR_RULE, REVISION, RULE
 
-        if not comparison or phase != "repair" or value["repair_placement_revision"] != REVISION:
+        repair_revision = value["repair_placement_revision"]
+        if not comparison or phase != "repair" or repair_revision not in {REVISION, PAIR_REVISION}:
             raise ValueError("repair_placement_stage_or_revision_drift")
-        value["coverage_wire_rule"] = RULE
+        paired = repair_revision == PAIR_REVISION
+        value["coverage_wire_rule"] = PAIR_RULE if paired else RULE
         value["authoring_guidance"] = {
-            "revision": REVISION,
+            "revision": repair_revision,
             "text": (
                 "Use the repair coverage_wire_rule. Address the prior checker's specific "
                 "findings, preserving the exact selected evidence and material qualifications. "
@@ -172,6 +174,25 @@ def build_wire(request: dict[str, Any]) -> dict[str, Any]:
             "Declare each claim's requested-part and answer/context role inside that claim. "
             "Coverage rows contain status and gaps only.",
         )
+        if paired:
+            value["comparison_contract"] = PAIR_RULE
+            value["identity_contract"] = (
+                "The server assigns c1,c2 and later positions to ordinary claims, "
+                "then appends the optional paired finding. Use positional IDs only "
+                "in sections and questions. Never place ordinary claims as answers "
+                "to the comparison part."
+            )
+            value["request_quality_rule"] = (
+                "For the paired comparison row, answered requires a finding and no gaps; "
+                "partial requires a finding and real gaps; lacks_evidence requires a null "
+                "finding and evidence gaps. For other parts derive answer and context "
+                "references from ordinary claim placements and preserve all gaps."
+            )
+            system_draft = system_draft.replace(
+                "Coverage rows contain status and gaps only.",
+                "Use a paired finding or explicit abstention in the comparison row. "
+                "Single-source notes can only be context for that comparison.",
+            )
     selected = ROUTES["check_recheck_probe" if phase == "check" else "draft_repair"]
     wire = _build_request_kwargs(
         profile=RequestProfile(selected["model"], None, False, selected["effort"], True),

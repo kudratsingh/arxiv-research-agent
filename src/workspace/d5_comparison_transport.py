@@ -185,6 +185,7 @@ class ComparisonCampaignTransport:
             "checker_max_tokens",
             "oversized",
             "final_negative",
+            "final_comparison_negative",
         }:
             raise ValueError("unknown_comparison_transport_scenario")
         self.key, self.repair_all, self.scenario = key, repair_all, scenario
@@ -231,9 +232,13 @@ class ComparisonCampaignTransport:
                 if probe
                 else checker_payload(context, negative=self.repair_all and self.checks == 1)
             )
-            if not probe and self.scenario == "final_negative" and self.checks >= 2:
+            if not probe and self.scenario in {"final_negative", "final_comparison_negative"} and self.checks >= 2:
                 if payload["claim_reviews"]:
-                    first = next(iter(payload["claim_reviews"]))
+                    first = (
+                        next(reversed(payload["claim_reviews"]))
+                        if self.scenario == "final_comparison_negative"
+                        else next(iter(payload["claim_reviews"]))
+                    )
                     payload["claim_reviews"][first]["decision"] = "unsupported"
                     payload["claim_reviews"][first]["reason"] = (
                         "Synthetic final whole-claim support rejection after complete repair/recheck; resolving citations do not establish semantic support. "
@@ -249,6 +254,27 @@ class ComparisonCampaignTransport:
             if "repair_placement_revision" in context:
                 response_body = payload["response"]
                 if response_body["disposition"] != "full_abstention":
+                    from src.workspace.d5_repair_placement import PAIR_REVISION
+
+                    if context["repair_placement_revision"] == PAIR_REVISION:
+                        sealed = context["sealed_request"]
+                        (part,) = [p["id"] for p in sealed["task_policy"]["requested_parts"] if p["kind"] == "comparison"]
+                        claim_id = f"c{len(response_body['claims'])}"
+                        row = response_body["coverage"][part]
+                        assert row["answer_claim_ids"] == [claim_id]
+                        finding = response_body["claims"].pop()
+                        if self.scenario == "final_comparison_negative":
+                            finding["text"] = (
+                                "The two works evaluated the same tasks with identical metrics, "
+                                "and the second system empirically outperformed the first."
+                            )
+                        a, b = sorted(finding.pop("handles"), key=lambda h: sealed["units"][h]["work_id"])
+                        row["finding"] = {**finding, "source_a_handle": a, "source_b_handle": b}
+                        for coverage in response_body["coverage"].values():
+                            for role in ("answer", "context"):
+                                ids = coverage[f"{role}_claim_ids"]
+                                if claim_id in ids:
+                                    ids.remove(claim_id)
                     for claim in response_body["claims"]:
                         claim["placements"] = []
                     for part, coverage in response_body["coverage"].items():

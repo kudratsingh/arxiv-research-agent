@@ -388,6 +388,10 @@ def results(
         ],
         "probe_bindings": bindings,
         **(
+            {"historical_development_evidence": packet["development_reuse"]}
+            if packet["development_reuse"].get("use") == "development_contract_only" else {}
+        ),
+        **(
             {
                 "historical_probe_evidence": {"provenance": provenance, **carried},
             }

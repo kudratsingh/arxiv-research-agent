@@ -25,6 +25,7 @@ from src.workspace.d5_continuation_policy import CASE_MAP
 from src.workspace.d5_continuation_report import markdown
 from src.workspace.d5_fixture import install
 from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION, TARGETED_GUIDANCE_VERSION
+from src.workspace.d5_repair_placement import PAIR_REVISION
 from src.workspace.d5_repair_placement import REVISION as PLACEMENT_REVISION
 from tests.d5_campaign_gate import storage
 
@@ -70,6 +71,7 @@ def main() -> None:
     variants.add_argument("--checker-routing-successor", action="store_true")
     variants.add_argument("--historical-probes", type=Path)
     parser.add_argument("--compare-packet", type=Path)
+    parser.add_argument("--pair-successor", action="store_true")
     args = parser.parse_args()
     if (
         os.environ.get("ANTHROPIC_API_KEY") != "local-preview-disabled"
@@ -92,6 +94,8 @@ def main() -> None:
         parser.error("use a new directory under permanent evidence storage")
     args.out.mkdir(mode=0o700)
     historical_probes = read(args.historical_probes) if args.historical_probes else None
+    if args.pair_successor and historical_probes is None:
+        parser.error("--pair-successor requires --historical-probes")
     successor = (
         args.authentication_successor
         or args.evaluation_successor
@@ -117,6 +121,7 @@ def main() -> None:
             evaluation_successor=args.evaluation_successor,
             checker_routing_successor=args.checker_routing_successor,
             historical_probe_evidence=historical_probes,
+            pair_successor=args.pair_successor,
         )
         compiled = compile_packet(packet)
         old_cases = {case["id"]: case for case in (*old["cases"], *old["probes"])}
@@ -124,7 +129,12 @@ def main() -> None:
         for case in (*packet["cases"], *packet["probes"]):
             key = case["id"]
             original = old_cases[key]
-            if historical_probes is not None:
+            if args.pair_successor:
+                expected = deepcopy(original)
+                if any(p["kind"] == "comparison" for p in expected["sealed"]["task_policy"]["requested_parts"]):
+                    expected["sealed"]["repair_placement_revision"] = PAIR_REVISION
+                assert case == expected, f"unrelated case binding changed for {key}"
+            elif historical_probes is not None:
                 comparable = deepcopy(case)
                 if "repair_placement_revision" in comparable["sealed"]:
                     assert (
@@ -204,7 +214,7 @@ def main() -> None:
             assert report["stop"] is None, report["stop"]
             assert list(transports) == packet["schedule"]
             assert set(report["outcomes"]) == set(packet["schedule"])
-            contacts = 24 if historical_probes is not None else 28
+            contacts = 20 if args.pair_successor else 24 if historical_probes is not None else 28
             assert report["accounting"]["new_scope"]["messages"] == contacts
             assert report["accounting"]["new_scope"]["counts"] == contacts
             if historical_probes is not None:
@@ -233,11 +243,14 @@ def main() -> None:
                 from src.workspace.d5_continuation_authority import (
                     active,
                     validate_development_stop,
+                    validate_placement_stop,
                 )
                 from src.workspace.qualification_budget import guard
 
                 cap = (
-                    69
+                    70
+                    if args.pair_successor
+                    else 69
                     if historical_probes is not None
                     else 67
                     if args.checker_routing_successor
@@ -247,6 +260,8 @@ def main() -> None:
                 owner = next(iter(compiled.values()))["owner"]
                 with store.pool.connection() as conn:
                     validate_development_stop(conn)
+                    if args.pair_successor:
+                        validate_placement_stop(conn)
                     receipt, core = active(conn, packet["program_id"])
                     assert receipt["scope_id"] == scope
                     assert core["limits"]["new_jobs"] == cap
