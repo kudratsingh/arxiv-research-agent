@@ -343,6 +343,7 @@ def results(
     verdicts = {k: v for b in bindings.values() for k, v in b["verdicts"].items()}
     carried = packet.get("historical_probe_evidence")
     provenance = packet.get("historical_probe_provenance")
+    learn_reuse = packet.get("development_reuse", {})
     if carried is not None and source_error is None:
         verdicts = {k: v for b in carried["bindings"].values() for k, v in b["verdicts"].items()}
     score = score_campaign(
@@ -388,8 +389,8 @@ def results(
         ],
         "probe_bindings": bindings,
         **(
-            {"historical_development_evidence": packet["development_reuse"]}
-            if packet["development_reuse"].get("use") == "development_contract_only" else {}
+            {"historical_development_evidence": learn_reuse}
+            if learn_reuse.get("use") == "development_contract_only" else {}
         ),
         **(
             {
