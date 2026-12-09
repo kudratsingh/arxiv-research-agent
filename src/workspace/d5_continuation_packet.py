@@ -20,6 +20,7 @@ from src.workspace.d5_continuation_policy import (
     PLACEMENT_PROBE_EVIDENCE_DIGEST,
     PROFILE,
     PROGRESSION,
+    RESEARCH_ONLY_EXTENSION_ID,
     REVISION,
     ROUTES,
     selected_limits,
@@ -126,15 +127,18 @@ def _upgrade(case: dict[str, Any], *, probe: bool, extension_id: str) -> dict[st
 def metadata(extension_id: str = "") -> dict[str, Any]:
     """Fixed interpretation and immutable v19 ancestry, never caller bookkeeping."""
     from src.workspace.d5_continuation_authority import (
+        BOUND_COMPARE,
         BOUND_LEARN,
         CHECKER_ROUTING_EXTENSION_ID,
         STOPPED_CHECKER_FIRST,
         STOPPED_CHECKER_FIRST_PACKET,
+        STOPPED_LAUNCH_RECOVERY,
     )
     from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION
     from src.workspace.d5_repair_placement import PAIR_REVISION
     from src.workspace.d5_repair_placement import REVISION as PLACEMENT_REVISION
 
+    research_only = extension_id == RESEARCH_ONLY_EXTENSION_ID
     paired = extension_id in PAIR_EXTENSIONS
     placement = extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}
     checker_routing = extension_id == CHECKER_ROUTING_EXTENSION_ID or placement
@@ -160,7 +164,10 @@ def metadata(extension_id: str = "") -> dict[str, Any]:
             "expires_at": "2026-11-18T00:34:09+00:00",
             "row_digest": "f521d303ec1237c675a6258dcde0eb806963b95b3e49ee053d07a31b5ad0ebff",
         },
-        "development_reuse": dict(BOUND_LEARN) if paired else {
+        "development_reuse": {
+            "use": "development_contract_only",
+            "learn": dict(BOUND_LEARN), "compare": dict(BOUND_COMPARE),
+        } if research_only else dict(BOUND_LEARN) if paired else {
             "old_packet": (
                 STOPPED_CHECKER_FIRST_PACKET
                 if placement
@@ -183,8 +190,13 @@ def metadata(extension_id: str = "") -> dict[str, Any]:
             "preserved_original_evaluation_denominator": 8,
             "original_v19_report_quality": "FAIL",
             "original_v19_attempted_evaluation": 4,
-            "unrun_research_references": list(CASE_MAP.values())[2:6],
-            "new_evaluation_denominator": 4,
+            "unrun_research_references": list(CASE_MAP.values())[3 if research_only else 2:6],
+            "new_evaluation_denominator": 3 if research_only else 4,
+            **(
+                {"preceding_scope": STOPPED_LAUNCH_RECOVERY["scope_id"],
+                 "preceding_research_denominator": 4, "preceding_memory_result": "unresolved"}
+                if research_only else {}
+            ),
             "fresh_heldout": False,
         },
         "stop_policy": selected_policy(extension_id)[1]["global_stop"],
@@ -202,6 +214,7 @@ def freeze(
     historical_probe_evidence: dict[str, Any] | None = None,
     pair_successor: bool = False,
     launch_recovery: bool = False,
+    research_only: bool = False,
 ) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
@@ -227,9 +240,10 @@ def freeze(
         authentication_successor=authentication_successor,
         evaluation_successor=evaluation_successor,
         checker_routing_successor=checker_routing_successor,
-        placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery),
+        placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery or research_only),
         pair_successor=pair_successor,
         launch_recovery=launch_recovery,
+        research_only=research_only,
     )
     snapshot_digest, _, _ = baseline_bindings(extension)
     guidance_revision = _guidance_revision(extension)
@@ -284,23 +298,10 @@ def freeze(
         "scoring": {
             **deepcopy(old["scoring"]),
             "revision": POLICY,
-            "evaluation_denominator": 4,
+            "evaluation_denominator": 3 if research_only else 4,
             "historical_evaluation_denominator": 8,
             "completion_min_ratio": 0.90,
             "interpretation": "Behavior under frozen evidence versus full research-need fulfillment are separate. No pooling of old/development claims into current thresholds.",
-        },
-        "development_reuse": {
-            "old_packet": BASE,
-            "old_checks_reused": False,
-            "reason": "Draft and repair guidance, request contexts and producer hashes change in both modes; old input-bound verdicts remain historical. Two fresh development contracts are required.",
-        },
-        "continuation_lineage": {
-            "preserved_original_evaluation_denominator": 8,
-            "original_v19_report_quality": "FAIL",
-            "original_v19_attempted_evaluation": 4,
-            "unrun_research_references": list(CASE_MAP.values())[2:6],
-            "new_evaluation_denominator": 4,
-            "fresh_heldout": False,
         },
         "stop_policy": PROGRESSION["global_stop"],
     }
@@ -319,9 +320,10 @@ def freeze(
             authentication_successor=authentication_successor,
             evaluation_successor=evaluation_successor,
             checker_routing_successor=checker_routing_successor,
-            placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery),
+            placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery or research_only),
             pair_successor=pair_successor,
             launch_recovery=launch_recovery,
+            research_only=research_only,
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -414,7 +416,7 @@ def verify_packet(p: dict[str, Any]) -> None:
     expected_scoring = {
         **old["scoring"],
         "revision": POLICY,
-        "evaluation_denominator": 4,
+        "evaluation_denominator": 3 if extension_id == RESEARCH_ONLY_EXTENSION_ID else 4,
         "historical_evaluation_denominator": 8,
         "completion_min_ratio": 0.90,
         "interpretation": "Behavior under frozen evidence versus full research-need fulfillment are separate. No pooling of old/development claims into current thresholds.",
@@ -423,9 +425,16 @@ def verify_packet(p: dict[str, Any]) -> None:
         raise AdmissionError("continuation_frozen_substantive_threshold_drift")
     original = {c["id"]: c for c in (*old["cases"], *old["probes"])}
     if extension_id in PAIR_EXTENSIONS:
-        learn = _upgrade(original["campaign-dev-learn"], probe=False, extension_id=extension_id)
-        if _digest(learn["candidate_initial_wire"]) != expected_metadata["development_reuse"]["draft_request_digest"]:
-            raise AdmissionError("continuation_historical_learn_request_drift")
+        reuse = expected_metadata["development_reuse"]
+        development = (
+            (("campaign-dev-learn", reuse["learn"]), ("campaign-dev-compare", reuse["compare"]))
+            if extension_id == RESEARCH_ONLY_EXTENSION_ID
+            else (("campaign-dev-learn", reuse),)
+        )
+        for old_case_id, receipt in development:
+            sealed = _upgrade(original[old_case_id], probe=False, extension_id=extension_id)
+            if _digest(sealed["candidate_initial_wire"]) != receipt["draft_request_digest"]:
+                raise AdmissionError("continuation_historical_development_request_drift")
     selected = [(k, v) for k, v in CASE_MAP.items() if k in schedule]
     for current, (key, prior_id) in zip((*p["cases"], *p["probes"]), selected, strict=True):
         prior = original[prior_id]
@@ -613,6 +622,7 @@ def _template(p: dict[str, Any]) -> dict[str, Any]:
         "period_limits": PERIOD_LIMITS,
         "programme_expires_at": core["programme_expiry"],
         **({"learn_recheck_reuse_approved": False} if core["extension_id"] in PAIR_EXTENSIONS else {}),
+        **({"compare_recheck_reuse_approved": False} if core["extension_id"] == RESEARCH_ONLY_EXTENSION_ID else {}),
         **(
             {"programme_window_approved": False}
             if core["expiry_policy"]["programme_renewal"]
@@ -635,8 +645,9 @@ def receipt_matches(p: dict[str, Any], receipt: dict[str, Any]) -> bool:
     }
     if expected["campaign_extension"]["core"]["capacity_change"]:
         mutable.add("capacity_amendment_approved")
-    if "learn_recheck_reuse_approved" in expected:
-        mutable.add("learn_recheck_reuse_approved")
+    for flag in ("learn_recheck_reuse_approved", "compare_recheck_reuse_approved"):
+        if flag in expected:
+            mutable.add(flag)
     if "programme_window_approved" in expected:
         mutable.update(("programme_window_approved", "programme_expires_at"))
     return set(receipt) == set(expected) and all(
@@ -688,8 +699,9 @@ def authorize_fixture(store: Any, p: dict[str, Any]) -> dict[str, Any]:
     value = template(p)
     value["capacity_amendment_approved"] = p["campaign_extension"]["core"]["capacity_change"]
     now = datetime.now(UTC)
-    if "learn_recheck_reuse_approved" in value:
-        value["learn_recheck_reuse_approved"] = True
+    for flag in ("learn_recheck_reuse_approved", "compare_recheck_reuse_approved"):
+        if flag in value:
+            value[flag] = True
     if "programme_window_approved" in value:
         seconds = p["campaign_extension"]["core"]["expiry_policy"][
             "programme_window_seconds_from_approval"

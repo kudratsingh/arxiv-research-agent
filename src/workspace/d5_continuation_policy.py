@@ -23,7 +23,9 @@ LIMITS: dict[str, Any] = {
 PLACEMENT_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-repair-placement-v1"
 PAIR_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-comparison-pair-v1"
 LAUNCH_RECOVERY_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-comparison-pair-launch-v1"
-PAIR_EXTENSIONS = frozenset({PAIR_EXTENSION_ID, LAUNCH_RECOVERY_EXTENSION_ID})
+RESEARCH_ONLY_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-unrun-research-v1"
+PAIR_EXTENSIONS = frozenset({PAIR_EXTENSION_ID, LAUNCH_RECOVERY_EXTENSION_ID, RESEARCH_ONLY_EXTENSION_ID})
+RESEARCH_ONLY_LIMITS = {**LIMITS, "jobs": 3, "messages": 12, "counts": 12, "new_usd": "3.60"}
 PAIR_LIMITS = {**LIMITS, "jobs": 5, "messages": 20, "counts": 20, "new_usd": "6.00"}
 PLACEMENT_LIMITS = {**LIMITS, "jobs": 6, "messages": 24, "counts": 24, "new_usd": "7.20"}
 PLACEMENT_PROBE_EVIDENCE_DIGEST = "71b09f6444b802235c301324337e458cd97ca5deb19f72bcd45f773a347e4d3a"
@@ -66,12 +68,16 @@ CHECKER_FIRST_PROGRESSION = {
 
 
 def selected_limits(extension_id: str) -> dict[str, Any]:
+    if extension_id == RESEARCH_ONLY_EXTENSION_ID:
+        return RESEARCH_ONLY_LIMITS
     if extension_id in PAIR_EXTENSIONS:
         return PAIR_LIMITS
     return PLACEMENT_LIMITS if extension_id == PLACEMENT_EXTENSION_ID else LIMITS
 
 
 def selected_stages(extension_id: str) -> list[str]:
+    if extension_id == RESEARCH_ONLY_EXTENSION_ID:
+        return ["C"]
     return ["B", "C"] if extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS} else ["B", "C", "D"]
 
 
@@ -81,6 +87,17 @@ def selected_policy(extension_id: str) -> tuple[list[str], dict[str, Any]]:
     order = list(CASE_MAP)
     if extension_id == CHECKER_ROUTING_EXTENSION_ID:
         return order[6:] + order[:6], CHECKER_FIRST_PROGRESSION
+    if extension_id == RESEARCH_ONLY_EXTENSION_ID:
+        return order[3:6], {
+            **PROGRESSION,
+            "revision": "unrun-research-with-two-bound-development-contracts-v20.6",
+            "development": (
+                "Require explicit authorization for both exact, fully metered historical "
+                "Learn and Compare final checker contracts. Their failed quality verdicts "
+                "remain failed. No development or Memory reruns."
+            ),
+            "probes": "Preserve 20 historical machine-reference verdicts. No new probes.",
+        }
     if extension_id in PAIR_EXTENSIONS:
         return order[1:6], {
             **PROGRESSION,

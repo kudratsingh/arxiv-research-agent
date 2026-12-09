@@ -87,6 +87,14 @@ def exercise_launcher(store, prospective, archived, tmp_path):
         ).fetchone()[0]
     write(tmp_path / "SYNTHETIC-CLOSEOUT.json", closure_record)
 
+    return verify_launcher_packets(store, prospective, tmp_path)
+
+
+def verify_launcher_packets(store, prospective, tmp_path):
+    """Exercise the shared launcher entry with the already registered mock grant."""
+    auth = template(prospective)
+    expected_jobs = len(prospective["schedule"])
+    expected_pairs = expected_jobs * 4
     packet_file = tmp_path / "exact.json.gz"
     write(packet_file, prospective)
     mismatched = deepcopy(prospective)
@@ -123,7 +131,7 @@ def exercise_launcher(store, prospective, archived, tmp_path):
     assert accepted.returncode == 0, accepted.stderr
     report = read(out / "results.json")
     assert list(report["case_census"]) == prospective["schedule"]
-    assert report["stop"] is None and len(report["outcomes"]) == 5
+    assert report["stop"] is None and len(report["outcomes"]) == expected_jobs
     assert all(row["simulated"] for row in report["raw_results"].values())
     for row in report["raw_results"].values():
         counts, messages = row["contacts"][::2], row["contacts"][1::2]
@@ -136,10 +144,13 @@ def exercise_launcher(store, prospective, archived, tmp_path):
             assert count["body"] == {
                 k: v for k, v in message["body"].items() if k not in {"max_tokens", "temperature"}
             }
-    assert report["accounting"]["new_scope"]["messages"] == 20
-    assert report["accounting"]["new_scope"]["counts"] == 20
+    assert report["accounting"]["new_scope"]["messages"] == expected_pairs
+    assert report["accounting"]["new_scope"]["counts"] == expected_pairs
     assert report["accounting"]["cumulative"]["funded_programme_jobs"] == 70
-    assert report["historical_development_evidence"]["quality_accepted"] is False
+    historical = report["historical_development_evidence"]
+    assert historical == prospective["development_reuse"]
+    for evidence in (historical["learn"], historical["compare"]) if "learn" in historical else (historical,):
+        assert evidence["quality_accepted"] is False
     assert report["denominators"]["probes_run_in_scope"] == 0
     with store.pool.connection() as conn:
         validate_unused_pair(conn, revocation_required=True)
@@ -157,11 +168,12 @@ def exercise_launcher(store, prospective, archived, tmp_path):
         "mismatched_packet_admission": "d5_successor_active_unused_scope_required",
         "mismatched_packet_funded_jobs": 0,
         "exact_packet_exit": accepted.returncode,
-        "mock_messages": 20,
-        "exact_paired_mock_counts": 20,
+        "mock_messages": expected_pairs,
+        "exact_paired_mock_counts": expected_pairs,
         "duplicate_packet_exit": duplicate.returncode,
         "recorded_programme_cap": 70,
         "historical_learn_quality_accepted": False,
+        **({"historical_compare_quality_accepted": False} if "compare" in historical else {}),
         "provider_contacts": 0,
         "token_count_contacts": 0,
     }
