@@ -22,10 +22,15 @@ from src.workspace.d5_continuation_packet import (
     record,
     template,
 )
-from src.workspace.d5_continuation_policy import RESEARCH_REMAINDER_EXTENSION_ID
+from src.workspace.d5_continuation_policy import (
+    RESEARCH_REMAINDER_EXTENSION_ID,
+    selected_limits,
+    selected_stages,
+)
 from src.workspace.d5_fixture import install
 from src.workspace.d5_repair_placement import configure, decode
 from src.workspace.d5_report_binding import message_output
+from src.workspace.d5_scope import valid_limits
 from tests.d5_campaign_gate import storage
 from tests.test_workspace_d5_launcher_recovery import ROOT, verify_launcher_packets
 
@@ -42,8 +47,12 @@ def normalize_sealed(sealed, payload):
     return normalize(payload, list(sealed["units"]), sealed["response_purpose"], sealed["task_policy"])[1]
 
 
+@pytest.mark.unit
 def test_remainder_preserves_three_case_predecessor_and_failed_retrieval():
     lineage = metadata(RESEARCH_REMAINDER_EXTENSION_ID)["continuation_lineage"]
+    limits = selected_limits(RESEARCH_REMAINDER_EXTENSION_ID)
+    assert valid_limits(limits) and selected_stages(RESEARCH_REMAINDER_EXTENSION_ID) == ["C"]
+    assert (limits["jobs"], limits["messages"], limits["counts"], limits["new_usd"]) == (2, 8, 8, "2.40")
     assert lineage["preceding_research_denominator"] == 3
     assert lineage["preceding_memory_result"] == "unresolved"
     assert lineage["preceding_retrieval_result"] == "failed"
@@ -54,6 +63,7 @@ def test_remainder_preserves_three_case_predecessor_and_failed_retrieval():
     ]
 
 
+@pytest.mark.unit
 def test_verification_context_only_and_partial_require_different_placements():
     sealed = prospective_sealed("verification")
     context = initial_context(sealed)
@@ -97,6 +107,7 @@ def test_verification_context_only_and_partial_require_different_placements():
         normalize_sealed(sealed, honest_partial)
 
 
+@pytest.mark.unit
 def test_insufficient_is_full_abstention_and_forbids_context_claim_references():
     sealed = prospective_sealed("insufficient")
     payload = draft_payload(initial_context(sealed))
@@ -111,6 +122,7 @@ def test_insufficient_is_full_abstention_and_forbids_context_claim_references():
         normalize_sealed(sealed, payload)
 
 
+@pytest.mark.unit
 def test_archived_retrieval_repair_remains_rejected():
     if not ARCHIVE.exists():
         pytest.skip("requires the permanent immutable live archive")
