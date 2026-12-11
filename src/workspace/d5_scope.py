@@ -67,6 +67,7 @@ def valid_limits(value: Any) -> bool:
         PAIR_LIMITS,
         PLACEMENT_LIMITS,
         RESEARCH_ONLY_LIMITS,
+        RESEARCH_REMAINDER_LIMITS,
     )
     from src.workspace.d5_coverage_policy import PROFILES
     from src.workspace.d5_operations import OPUS_LIMITS
@@ -75,6 +76,7 @@ def valid_limits(value: Any) -> bool:
         PLACEMENT_LIMITS,
         PAIR_LIMITS,
         RESEARCH_ONLY_LIMITS,
+        RESEARCH_REMAINDER_LIMITS,
         LIMITS,
         OPUS_LIMITS,
         CAMPAIGN_LIMITS,

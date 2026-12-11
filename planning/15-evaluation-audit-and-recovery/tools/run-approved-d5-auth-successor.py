@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from src.workspace.d5_continuation_authority import (
     EVALUATION_EXTENSION_ID,
     PAIR_EXTENSIONS,
     PLACEMENT_EXTENSION_ID,
+    RESEARCH_REMAINDER_EXTENSION_ID,
     active,
 )
 from src.workspace.d5_continuation_packet import verify_packet
@@ -110,10 +112,55 @@ def verify_first_dispatch(
             raise AdmissionError("d5_successor_active_unused_scope_required")
 
 
+def verify_child_imports(environment: dict[str, str]) -> dict:
+    """Use the exact campaign interpreter and environment without any network I/O."""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", '''
+import json, sys
+from importlib.metadata import version
+from pathlib import Path
+
+def offline(event, args):
+    if event.startswith("socket.") or event in {"os.exec", "os.system", "subprocess.Popen"}:
+        raise RuntimeError("d5_import_check_network_and_process_guard")
+
+sys.addaudithook(offline)
+from src.workspace.d5_campaign import main
+from src.workspace.d5_comparison_transport import ComparisonCampaignTransport
+
+module = Path(sys.modules[main.__module__].__file__).resolve()
+if module != Path.cwd() / "src/workspace/d5_campaign.py":
+    raise RuntimeError("d5_import_check_wrong_worktree")
+lock = Path("requirements-lock.txt").read_text().splitlines()
+names = ("anthropic", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py")
+pins = {name: version(name) for name in names}
+if any(f"{name}=={pin}" not in lock for name, pin in pins.items()):
+    raise RuntimeError("d5_import_check_unpinned_dependency")
+print(json.dumps({"pins": pins, "interpreter": sys.executable, "network_blocked": True,
+                  "jsonschema_module": sys.modules["jsonschema"].__file__}))
+'''],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0 or result.stderr:
+            raise AdmissionError("d5_exact_child_import_check_failed")
+        pins = json.loads(result.stdout)
+        if pins.get("interpreter") != sys.executable or pins.get("network_blocked") is not True:
+            raise AdmissionError("d5_exact_child_import_receipt_mismatch")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        raise AdmissionError("d5_exact_child_import_check_failed") from None
+    return pins
+
+
 def run(packet_path: Path, out: Path, *, offline_fixture: bool = False) -> int:
     packet = read(packet_path)
     verify_packet(packet)
-    successor_extension(packet)
+    extension = successor_extension(packet)
     if out.exists() or (
         not offline_fixture and any(
             out.resolve().is_relative_to(Path(prefix))
@@ -134,6 +181,7 @@ def run(packet_path: Path, out: Path, *, offline_fixture: bool = False) -> int:
             raise AdmissionError("d5_successor_runner_already_active")
         verify_first_dispatch(pool, packet, scope, offline_fixture=offline_fixture)
         if offline_fixture:
+            imports = verify_child_imports(dict(os.environ)) if extension == RESEARCH_REMAINDER_EXTENSION_ID else None
             from src.workspace.d5_campaign import run as campaign_run
             from src.workspace.d5_comparison_transport import ComparisonCampaignTransport
 
@@ -143,10 +191,15 @@ def run(packet_path: Path, out: Path, *, offline_fixture: bool = False) -> int:
             ))
             out.mkdir(mode=0o700)
             write(out / "results.json", report)
+            if imports is not None:
+                write(out / "CHILD-IMPORT-PREFLIGHT.json", imports)
             return int(report["stop"] is not None)
         env = qualification_environment()
+        imports = verify_child_imports(env) if extension == RESEARCH_REMAINDER_EXTENSION_ID else None
         key = env["ANTHROPIC_API_KEY"]
         out.mkdir(mode=0o700)
+        if imports is not None:
+            write(out / "CHILD-IMPORT-PREFLIGHT.json", imports)
         with (
             subprocess.Popen(
                 [

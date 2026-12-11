@@ -23,6 +23,8 @@ from src.workspace.d5_continuation_policy import (
     PROGRAM_LIMITS,
     PROGRAMME_EXPIRY,
     RESEARCH_ONLY_EXTENSION_ID,
+    RESEARCH_REMAINDER_EXTENSION_ID,
+    REUSED_DEVELOPMENT_EXTENSIONS,
     REVISION,
     selected_limits,
     selected_policy,
@@ -46,10 +48,21 @@ EXTENSION_IDS = (
     PAIR_EXTENSION_ID,
     LAUNCH_RECOVERY_EXTENSION_ID,
     RESEARCH_ONLY_EXTENSION_ID,
+    RESEARCH_REMAINDER_EXTENSION_ID,
 )
 RESEARCH_SNAPSHOT = "8e18138b560bf782b4fc06aa065b8630e0c42d88c70fd9c05294f1fdf87014da"
 RESEARCH_MEMBERS = "abe0a00578e245d0b6f8a8c7b194c5adfa6c6276ed9d81562dba4fc085f06387"
 RESEARCH_HISTORY = "d1a1f01f8b0ebbf949efc0139868b3383f38c23e83cd0c65d4fb67e8ea523f24"
+REMAINDER_SNAPSHOT = "2d4a8bf4321a722b7b7752797d9331b242bef90e1ad0e78f2d5f35d40bed6b62"
+REMAINDER_MEMBERS = "fe6bb6148558dd659c8896863abbea147d12305459aa3c2e2ab74d94d9ba1c4d"
+REMAINDER_HISTORY = "4cf2568a3d06100ff851380bed51d7f88b480feb03e0b002c62bc0e06ea07eee"
+STOPPED_RESEARCH_ONLY = {
+    "scope_id": "d5-a3a6a19efa600b4fd308d751",
+    "authorization_digest": "7b966e02ddf336ee16cd6819eee3f1f94f56945606fb8c86c15fd2603eecf63a",
+    "authority_row": "e4e8c4bd88bf8eb125dd4414db190cbef1ebc306e6c74f26d070df1040a3a149",
+    "scope_row": "1e987918a30f167ddb9dd8702a3fdb7efb69ebf1b08eaafacb0ad573ef65f32b",
+    "case_job_reservation_rows": "ec1d9b7083ecbd4b22a5b029dd86c8f16b6abc69c95c3171ec28ca6b0bace000",
+}
 STOPPED_LAUNCH_RECOVERY = {
     "scope_id": "d5-e55aacd17a059b1623211cae",
     "authorization_digest": "93529eb1b0e5197d2a8441d0243cf72caea1976e2e70de48424728d3012ddfa5",
@@ -198,7 +211,7 @@ def window_fields(extension_id: str) -> dict[str, Any]:
                     "superseded_unused_grant": dict(UNUSED_PAIR_GRANT),
                     "launcher_sha256": sha256(LAUNCHER_PATH.read_bytes()).hexdigest(),
                 }
-                if extension_id in {LAUNCH_RECOVERY_EXTENSION_ID, RESEARCH_ONLY_EXTENSION_ID}
+                if extension_id in {LAUNCH_RECOVERY_EXTENSION_ID, *REUSED_DEVELOPMENT_EXTENSIONS}
                 else {}
             ),
             **(
@@ -207,8 +220,12 @@ def window_fields(extension_id: str) -> dict[str, Any]:
                     "compare_recheck_reuse": dict(BOUND_COMPARE),
                     "prior_pair_closeout_digest": PAIR_CLOSEOUT_DIGEST,
                 }
-                if extension_id == RESEARCH_ONLY_EXTENSION_ID
+                if extension_id in REUSED_DEVELOPMENT_EXTENSIONS
                 else {}
+            ),
+            **(
+                {"stopped_retrieval": dict(STOPPED_RESEARCH_ONLY)}
+                if extension_id == RESEARCH_REMAINDER_EXTENSION_ID else {}
             ),
         }
     elif extension_id == AUTHENTICATION_EXTENSION_ID:
@@ -228,7 +245,7 @@ def window_fields(extension_id: str) -> dict[str, Any]:
 
 
 def capacity_fields(extension_id: str) -> dict[str, Any]:
-    if extension_id in {LAUNCH_RECOVERY_EXTENSION_ID, RESEARCH_ONLY_EXTENSION_ID}:
+    if extension_id in {LAUNCH_RECOVERY_EXTENSION_ID, *REUSED_DEVELOPMENT_EXTENSIONS}:
         return {"limits": {**PROGRAM_LIMITS, "new_jobs": 70}, "capacity_change": False}
     if extension_id == PAIR_EXTENSION_ID:
         return {
@@ -267,6 +284,7 @@ def extension_for(
     pair_successor: bool = False,
     launch_recovery: bool = False,
     research_only: bool = False,
+    research_remainder: bool = False,
 ) -> str:
     selected = [
         extension
@@ -279,6 +297,7 @@ def extension_for(
             (pair_successor, PAIR_EXTENSION_ID),
             (launch_recovery, LAUNCH_RECOVERY_EXTENSION_ID),
             (research_only, RESEARCH_ONLY_EXTENSION_ID),
+            (research_remainder, RESEARCH_REMAINDER_EXTENSION_ID),
         )
         if enabled
     ]
@@ -288,6 +307,8 @@ def extension_for(
 
 
 def baseline_bindings(extension_id: str) -> tuple[str, str, str]:
+    if extension_id == RESEARCH_REMAINDER_EXTENSION_ID:
+        return REMAINDER_SNAPSHOT, REMAINDER_MEMBERS, REMAINDER_HISTORY
     if extension_id == RESEARCH_ONLY_EXTENSION_ID:
         return RESEARCH_SNAPSHOT, RESEARCH_MEMBERS, RESEARCH_HISTORY
     if extension_id == LAUNCH_RECOVERY_EXTENSION_ID:
@@ -416,6 +437,13 @@ def validate_stopped_launcher_recovery(conn: Any) -> None:
         raise AdmissionError("continuation_prior_pair_closeout_digest_drift")
 
 
+def validate_stopped_retrieval(conn: Any) -> None:
+    _validate_stopped_run(
+        conn, STOPPED_RESEARCH_ONLY, RESEARCH_ONLY_EXTENSION_ID,
+        "continuation_stopped_retrieval_receipt_drift", jobs=1,
+    )
+
+
 def bound_compare_contract(conn: Any, authorization: dict[str, Any]) -> dict[str, Any]:
     if (
         authorization.get("approved") is not True
@@ -511,6 +539,7 @@ def proposal(
     pair_successor: bool = False,
     launch_recovery: bool = False,
     research_only: bool = False,
+    research_remainder: bool = False,
 ) -> dict[str, Any]:
     extension_id = extension_for(
         new_window=new_window,
@@ -521,11 +550,14 @@ def proposal(
         pair_successor=pair_successor,
         launch_recovery=launch_recovery,
         research_only=research_only,
+        research_remainder=research_remainder,
     )
     snapshot_digest, _, _ = baseline_bindings(extension_id)
     if program_id != PROGRAM_ID or _digest(snapshot) != snapshot_digest:
         raise AdmissionError(
-            "continuation_exact_post_memory_snapshot_required"
+            "continuation_exact_post_retrieval_snapshot_required"
+            if research_remainder
+            else "continuation_exact_post_memory_snapshot_required"
             if research_only
             else "continuation_exact_unused_launcher_snapshot_required"
             if launch_recovery
@@ -667,8 +699,10 @@ def validate_proposal(conn: Any, value: dict[str, Any], *, fresh: bool) -> dict[
         validate_placement_stop(conn)
     if extension_id == LAUNCH_RECOVERY_EXTENSION_ID:
         validate_unused_pair(conn)
-    if extension_id == RESEARCH_ONLY_EXTENSION_ID:
+    if extension_id in REUSED_DEVELOPMENT_EXTENSIONS:
         validate_stopped_launcher_recovery(conn)
+    if extension_id == RESEARCH_REMAINDER_EXTENSION_ID:
+        validate_stopped_retrieval(conn)
     prior_members = core.get("basis_members", [])
     basis = core.get("basis", {})
     if (
@@ -780,7 +814,7 @@ def _validate_receipt(conn: Any, receipt: dict[str, Any], *, fresh: bool) -> dic
         bound_learn_contract(conn, receipt)
     if core["extension_id"] == LAUNCH_RECOVERY_EXTENSION_ID:
         validate_unused_pair(conn, revocation_required=True)
-    if core["extension_id"] == RESEARCH_ONLY_EXTENSION_ID:
+    if core["extension_id"] in REUSED_DEVELOPMENT_EXTENSIONS:
         bound_compare_contract(conn, receipt)
     expected = receipt.get("source_bindings", {})
     actual = {
@@ -821,7 +855,7 @@ def record_external(
         digest = _digest(receipt)
         # Only the exact stopped authentication parent may coexist. The
         # validation below rechecks its journal, scope and original window.
-        if extension_id in {LAUNCH_RECOVERY_EXTENSION_ID, RESEARCH_ONLY_EXTENSION_ID}:
+        if extension_id in {LAUNCH_RECOVERY_EXTENSION_ID, *REUSED_DEVELOPMENT_EXTENSIONS}:
             prior = [row for row in prior if row[0] == extension_id or row[0] == EXTENSION_ID]
         elif extension_id == PAIR_EXTENSION_ID:
             prior = [row for row in prior if row[0] not in {
@@ -1111,7 +1145,9 @@ def active(
     recorded = {row[0] for row in rows}
     ancestry = {WINDOW_EXTENSION_ID, AUTHENTICATION_EXTENSION_ID, EVALUATION_EXTENSION_ID}
     paired_ancestry = ancestry | {CHECKER_ROUTING_EXTENSION_ID, PLACEMENT_EXTENSION_ID, PAIR_EXTENSION_ID}
-    if recorded == paired_ancestry | {LAUNCH_RECOVERY_EXTENSION_ID, RESEARCH_ONLY_EXTENSION_ID}:
+    if recorded == paired_ancestry | {LAUNCH_RECOVERY_EXTENSION_ID, *REUSED_DEVELOPMENT_EXTENSIONS}:
+        rows = [row for row in rows if row[0] == RESEARCH_REMAINDER_EXTENSION_ID]
+    elif recorded == paired_ancestry | {LAUNCH_RECOVERY_EXTENSION_ID, RESEARCH_ONLY_EXTENSION_ID}:
         rows = [row for row in rows if row[0] == RESEARCH_ONLY_EXTENSION_ID]
     elif recorded == paired_ancestry | {LAUNCH_RECOVERY_EXTENSION_ID}:
         rows = [row for row in rows if row[0] == LAUNCH_RECOVERY_EXTENSION_ID]

@@ -20,7 +20,8 @@ from src.workspace.d5_continuation_policy import (
     PLACEMENT_PROBE_EVIDENCE_DIGEST,
     PROFILE,
     PROGRESSION,
-    RESEARCH_ONLY_EXTENSION_ID,
+    RESEARCH_REMAINDER_EXTENSION_ID,
+    REUSED_DEVELOPMENT_EXTENSIONS,
     REVISION,
     ROUTES,
     selected_limits,
@@ -133,12 +134,14 @@ def metadata(extension_id: str = "") -> dict[str, Any]:
         STOPPED_CHECKER_FIRST,
         STOPPED_CHECKER_FIRST_PACKET,
         STOPPED_LAUNCH_RECOVERY,
+        STOPPED_RESEARCH_ONLY,
     )
     from src.workspace.d5_quality_guidance import CHECKER_GUIDANCE_VERSION
     from src.workspace.d5_repair_placement import PAIR_REVISION
     from src.workspace.d5_repair_placement import REVISION as PLACEMENT_REVISION
 
-    research_only = extension_id == RESEARCH_ONLY_EXTENSION_ID
+    research_only = extension_id in REUSED_DEVELOPMENT_EXTENSIONS
+    remainder = extension_id == RESEARCH_REMAINDER_EXTENSION_ID
     paired = extension_id in PAIR_EXTENSIONS
     placement = extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS}
     checker_routing = extension_id == CHECKER_ROUTING_EXTENSION_ID or placement
@@ -190,12 +193,17 @@ def metadata(extension_id: str = "") -> dict[str, Any]:
             "preserved_original_evaluation_denominator": 8,
             "original_v19_report_quality": "FAIL",
             "original_v19_attempted_evaluation": 4,
-            "unrun_research_references": list(CASE_MAP.values())[3 if research_only else 2:6],
-            "new_evaluation_denominator": 3 if research_only else 4,
+            "unrun_research_references": [CASE_MAP[key] for key in selected_policy(extension_id)[0] if "-research-" in key],
+            "new_evaluation_denominator": 2 if remainder else 3 if research_only else 4,
             **(
                 {"preceding_scope": STOPPED_LAUNCH_RECOVERY["scope_id"],
                  "preceding_research_denominator": 4, "preceding_memory_result": "unresolved"}
                 if research_only else {}
+            ),
+            **(
+                {"preceding_scope": STOPPED_RESEARCH_ONLY["scope_id"],
+                 "preceding_research_denominator": 3, "preceding_retrieval_result": "failed"}
+                if remainder else {}
             ),
             "fresh_heldout": False,
         },
@@ -215,6 +223,7 @@ def freeze(
     pair_successor: bool = False,
     launch_recovery: bool = False,
     research_only: bool = False,
+    research_remainder: bool = False,
 ) -> dict[str, Any]:
     from src.workspace.d5_adapter import qualification_producer
     from src.workspace.d5_behavior_scoring import POLICY
@@ -240,10 +249,11 @@ def freeze(
         authentication_successor=authentication_successor,
         evaluation_successor=evaluation_successor,
         checker_routing_successor=checker_routing_successor,
-        placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery or research_only),
+        placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery or research_only or research_remainder),
         pair_successor=pair_successor,
         launch_recovery=launch_recovery,
         research_only=research_only,
+        research_remainder=research_remainder,
     )
     snapshot_digest, _, _ = baseline_bindings(extension)
     guidance_revision = _guidance_revision(extension)
@@ -298,7 +308,7 @@ def freeze(
         "scoring": {
             **deepcopy(old["scoring"]),
             "revision": POLICY,
-            "evaluation_denominator": 3 if research_only else 4,
+            "evaluation_denominator": sum("-research-" in key for key in schedule),
             "historical_evaluation_denominator": 8,
             "completion_min_ratio": 0.90,
             "interpretation": "Behavior under frozen evidence versus full research-need fulfillment are separate. No pooling of old/development claims into current thresholds.",
@@ -320,10 +330,11 @@ def freeze(
             authentication_successor=authentication_successor,
             evaluation_successor=evaluation_successor,
             checker_routing_successor=checker_routing_successor,
-            placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery or research_only),
+            placement_successor=historical_probe_evidence is not None and not (pair_successor or launch_recovery or research_only or research_remainder),
             pair_successor=pair_successor,
             launch_recovery=launch_recovery,
             research_only=research_only,
+            research_remainder=research_remainder,
         )
     value["packet_digest"] = _digest(value)
     verify_packet(value)
@@ -416,7 +427,7 @@ def verify_packet(p: dict[str, Any]) -> None:
     expected_scoring = {
         **old["scoring"],
         "revision": POLICY,
-        "evaluation_denominator": 3 if extension_id == RESEARCH_ONLY_EXTENSION_ID else 4,
+        "evaluation_denominator": sum("-research-" in key for key in schedule),
         "historical_evaluation_denominator": 8,
         "completion_min_ratio": 0.90,
         "interpretation": "Behavior under frozen evidence versus full research-need fulfillment are separate. No pooling of old/development claims into current thresholds.",
@@ -428,7 +439,7 @@ def verify_packet(p: dict[str, Any]) -> None:
         reuse = expected_metadata["development_reuse"]
         development = (
             (("campaign-dev-learn", reuse["learn"]), ("campaign-dev-compare", reuse["compare"]))
-            if extension_id == RESEARCH_ONLY_EXTENSION_ID
+            if extension_id in REUSED_DEVELOPMENT_EXTENSIONS
             else (("campaign-dev-learn", reuse),)
         )
         for old_case_id, receipt in development:
@@ -622,7 +633,7 @@ def _template(p: dict[str, Any]) -> dict[str, Any]:
         "period_limits": PERIOD_LIMITS,
         "programme_expires_at": core["programme_expiry"],
         **({"learn_recheck_reuse_approved": False} if core["extension_id"] in PAIR_EXTENSIONS else {}),
-        **({"compare_recheck_reuse_approved": False} if core["extension_id"] == RESEARCH_ONLY_EXTENSION_ID else {}),
+        **({"compare_recheck_reuse_approved": False} if core["extension_id"] in REUSED_DEVELOPMENT_EXTENSIONS else {}),
         **(
             {"programme_window_approved": False}
             if core["expiry_policy"]["programme_renewal"]

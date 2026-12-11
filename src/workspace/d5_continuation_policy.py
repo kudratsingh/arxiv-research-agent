@@ -24,7 +24,10 @@ PLACEMENT_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-repair-pl
 PAIR_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-comparison-pair-v1"
 LAUNCH_RECOVERY_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-comparison-pair-launch-v1"
 RESEARCH_ONLY_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-unrun-research-v1"
-PAIR_EXTENSIONS = frozenset({PAIR_EXTENSION_ID, LAUNCH_RECOVERY_EXTENSION_ID, RESEARCH_ONLY_EXTENSION_ID})
+RESEARCH_REMAINDER_EXTENSION_ID = "research-evaluation-20261105-v1-behavior-v20-research-remainder-v1"
+REUSED_DEVELOPMENT_EXTENSIONS = frozenset({RESEARCH_ONLY_EXTENSION_ID, RESEARCH_REMAINDER_EXTENSION_ID})
+PAIR_EXTENSIONS = frozenset({PAIR_EXTENSION_ID, LAUNCH_RECOVERY_EXTENSION_ID, *REUSED_DEVELOPMENT_EXTENSIONS})
+RESEARCH_REMAINDER_LIMITS = {**LIMITS, "jobs": 2, "messages": 8, "counts": 8, "new_usd": "2.40"}
 RESEARCH_ONLY_LIMITS = {**LIMITS, "jobs": 3, "messages": 12, "counts": 12, "new_usd": "3.60"}
 PAIR_LIMITS = {**LIMITS, "jobs": 5, "messages": 20, "counts": 20, "new_usd": "6.00"}
 PLACEMENT_LIMITS = {**LIMITS, "jobs": 6, "messages": 24, "counts": 24, "new_usd": "7.20"}
@@ -68,6 +71,8 @@ CHECKER_FIRST_PROGRESSION = {
 
 
 def selected_limits(extension_id: str) -> dict[str, Any]:
+    if extension_id == RESEARCH_REMAINDER_EXTENSION_ID:
+        return RESEARCH_REMAINDER_LIMITS
     if extension_id == RESEARCH_ONLY_EXTENSION_ID:
         return RESEARCH_ONLY_LIMITS
     if extension_id in PAIR_EXTENSIONS:
@@ -76,7 +81,7 @@ def selected_limits(extension_id: str) -> dict[str, Any]:
 
 
 def selected_stages(extension_id: str) -> list[str]:
-    if extension_id == RESEARCH_ONLY_EXTENSION_ID:
+    if extension_id in REUSED_DEVELOPMENT_EXTENSIONS:
         return ["C"]
     return ["B", "C"] if extension_id in {PLACEMENT_EXTENSION_ID, *PAIR_EXTENSIONS} else ["B", "C", "D"]
 
@@ -87,10 +92,14 @@ def selected_policy(extension_id: str) -> tuple[list[str], dict[str, Any]]:
     order = list(CASE_MAP)
     if extension_id == CHECKER_ROUTING_EXTENSION_ID:
         return order[6:] + order[:6], CHECKER_FIRST_PROGRESSION
-    if extension_id == RESEARCH_ONLY_EXTENSION_ID:
-        return order[3:6], {
+    if extension_id in REUSED_DEVELOPMENT_EXTENSIONS:
+        return order[4 if extension_id == RESEARCH_REMAINDER_EXTENSION_ID else 3:6], {
             **PROGRESSION,
-            "revision": "unrun-research-with-two-bound-development-contracts-v20.6",
+            "revision": (
+                "remaining-research-with-two-bound-development-contracts-v20.7"
+                if extension_id == RESEARCH_REMAINDER_EXTENSION_ID
+                else "unrun-research-with-two-bound-development-contracts-v20.6"
+            ),
             "development": (
                 "Require explicit authorization for both exact, fully metered historical "
                 "Learn and Compare final checker contracts. Their failed quality verdicts "

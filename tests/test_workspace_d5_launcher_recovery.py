@@ -105,17 +105,15 @@ def verify_launcher_packets(store, prospective, tmp_path):
     mismatched["packet_digest"] = _digest(mismatched)
     mismatched_file = tmp_path / "mismatched.json.gz"
     write(mismatched_file, mismatched)
-    env = {
-        **os.environ, "D5_POSTGRES_URL": fixture_url(store),
-        "PYTHONPATH": os.pathsep.join((str(Path.cwd()), os.environ.get("PYTHONPATH", ""))),
-    }
+    env = {**os.environ, "D5_POSTGRES_URL": fixture_url(store)}
 
     def launch(path, target):
-        return subprocess.run(
-            [sys.executable, str(LAUNCHER_PATH), "run", "--offline-fixture",
-             "--packet", str(path), "--out", str(target)],
-            env=env, capture_output=True, text=True, timeout=180, check=False,
-        )
+        with LAUNCHER_PATH.open("rb") as source:
+            return subprocess.run(
+                [sys.executable, "-B", "-", "run", "--offline-fixture",
+                 "--packet", str(path), "--out", str(target)],
+                stdin=source, env=env, capture_output=True, text=True, timeout=180, check=False,
+            )
 
     mismatch_out = tmp_path / "mismatched-results"
     refusal = launch(mismatched_file, mismatch_out)
